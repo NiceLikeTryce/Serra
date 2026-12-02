@@ -1,0 +1,395 @@
+use crate::{
+    engine::Engine,
+    store::{self, Config, Finding},
+    tray, vault,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsString,
+    fs,
+    mem,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    ptr,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
+        Registry::{
+            RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        },
+        Threading::{
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        },
+    },
+};
+
+#[derive(Default)]
+pub struct LiveCounters {
+    pub checked: AtomicU64,
+    pub blocked: AtomicU64,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub(crate) fn process_image(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+}
+
+fn running_processes() -> Vec<(u32, PathBuf)> {
+    let mut out = Vec::new();
+    let self_pid = std::process::id();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = mem::zeroed();
+        entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 && pid != self_pid {
+                    if let Some(path) = process_image(pid) {
+                        out.push((pid, path));
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+fn terminate_pid(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
+pub(crate) fn startup_entries() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    unsafe {
+        let mut key: HKEY = ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
+            != ERROR_SUCCESS
+        {
+            return map;
+        }
+        let mut index = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u8; 4096];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut kind = 0u32;
+            let rc = RegEnumValueW(
+                key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                ptr::null_mut(),
+                &mut kind,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            );
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            index += 1;
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if kind == 1 || kind == 2 {
+                let words: Vec<u16> = data_buf[..data_len as usize]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                let val = String::from_utf16_lossy(&words);
+                map.insert(name, val);
+            }
+        }
+        RegCloseKey(key);
+    }
+    map
+}
+
+fn double_extension(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('.').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let last = *parts.last().unwrap_or(&"");
+    let prev = parts[parts.len() - 2];
+    let exec = matches!(
+        last,
+        "exe" | "scr" | "pif" | "com" | "bat" | "cmd" | "vbs" | "js" | "hta" | "ps1"
+    );
+    let decoy = matches!(
+        prev,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "jpg" | "jpeg"
+            | "png" | "gif" | "mp3" | "mp4" | "zip" | "rar"
+    );
+    exec && decoy
+}
+
+fn extract_exe_path(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let candidate = PathBuf::from(&rest[..end]);
+        return candidate.is_file().then_some(candidate);
+    }
+    let first = trimmed.split_whitespace().next()?;
+    let candidate = PathBuf::from(first);
+    candidate.is_file().then_some(candidate)
+}
+
+fn is_system_or_program_dir(path: &Path) -> bool {
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    s.starts_with(r"c:\windows\")
+        || s.starts_with(r"c:\program files\")
+        || s.starts_with(r"c:\program files (x86)\")
+}
+
+fn save_and_alert(root: &Path, mut finding: Finding, pid: Option<u32>, counters: &LiveCounters) {
+    if finding.confirmed && vault::user_restored(root, &finding) {
+        return;
+    }
+    let first = !root
+        .join("findings")
+        .join(format!("{}.json", finding.id()))
+        .exists();
+    if finding.save(root).is_err() {
+        return;
+    }
+    let mut isolated = false;
+    if finding.confirmed {
+        if let Some(pid) = pid {
+            if terminate_pid(pid) {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if let Err(e) = vault::isolate(root, &finding) {
+            finding.detail = e.to_string();
+            let _ = finding.save(root);
+        } else {
+            isolated = true;
+            counters.blocked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if first {
+        tray::alert(isolated);
+    }
+}
+
+pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
+    let self_exe = std::env::current_exe().ok();
+    let mut seen_pids: HashSet<u32> = running_processes().into_iter().map(|(p, _)| p).collect();
+    let mut seen_startup = startup_entries();
+    let mut clean_cache: HashMap<(PathBuf, u64, SystemTime), ()> = HashMap::new();
+    let mut engine: Option<Engine> = None;
+    let mut def_ver: Option<SystemTime> = None;
+    let mut last_use = Instant::now();
+    let mut tick: u64 = 0;
+
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_secs(2));
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(cfg) = Config::load(&root) else {
+            continue;
+        };
+        if !cfg.live_monitor {
+            if last_use.elapsed() > Duration::from_secs(60) {
+                engine = None;
+            }
+            continue;
+        }
+        let current_procs = running_processes();
+        let active_pids: HashSet<u32> = current_procs.iter().map(|(p, _)| *p).collect();
+        seen_pids.retain(|p| active_pids.contains(p));
+
+        let new_procs: Vec<(u32, PathBuf)> = current_procs
+            .into_iter()
+            .filter(|(pid, _)| seen_pids.insert(*pid))
+            .collect();
+
+        tick = tick.wrapping_add(1);
+        let check_startup = tick % 3 == 0;
+        let mut new_startups = Vec::new();
+        if check_startup {
+            let now_startup = startup_entries();
+            for (name, cmd) in now_startup {
+                if name.eq_ignore_ascii_case("SerraMonitor") {
+                    seen_startup.insert(name, cmd);
+                    continue;
+                }
+                if seen_startup.get(&name).map(String::as_str) != Some(cmd.as_str()) {
+                    seen_startup.insert(name.clone(), cmd.clone());
+                    new_startups.push((name, cmd));
+                }
+            }
+        }
+
+        if new_procs.is_empty() && new_startups.is_empty() {
+            if last_use.elapsed() > Duration::from_secs(60) {
+                engine = None;
+            }
+            continue;
+        }
+
+        // Load or refresh engine only when there is a new process or startup item to inspect
+        if let Ok(v) = fs::metadata(root.join("definitions.json")).and_then(|m| m.modified()) {
+            if engine.is_none() || def_ver != Some(v) {
+                if let Ok(e) = Engine::open(&root) {
+                    engine = Some(e);
+                    def_ver = Some(v);
+                }
+            }
+        }
+
+        for (pid, exe_path) in new_procs {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if exe_path.starts_with(&root)
+                || self_exe.as_ref().is_some_and(|s| s == &exe_path)
+                || cfg.is_allowed(&exe_path)
+            {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&exe_path) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let cache_key = (exe_path.clone(), meta.len(), mtime);
+            if clean_cache.contains_key(&cache_key) {
+                continue;
+            }
+            last_use = Instant::now();
+            counters.checked.fetch_add(1, Ordering::Relaxed);
+
+            let mut finding = None;
+            if let Some(eng) = engine.as_ref() {
+                if let Ok((hit, _)) = eng.file(&exe_path, "Live monitor", &stop) {
+                    finding = hit;
+                }
+            }
+            if finding.is_none() && double_extension(&exe_path) {
+                let digest = format!(
+                    "{:x}",
+                    Sha256::digest(exe_path.to_string_lossy().as_bytes())
+                );
+                finding = Some(Finding {
+                    path: exe_path.clone(),
+                    digest,
+                    name: "Suspicious disguised executable name".into(),
+                    confirmed: false,
+                    at: store::now(),
+                    origin: "Live monitor".into(),
+                    detail: "Disguised double-extension file launched.".into(),
+                });
+            }
+            if let Some(f) = finding {
+                save_and_alert(&root, f, Some(pid), &counters);
+            } else {
+                if clean_cache.len() > 4096 {
+                    clean_cache.clear();
+                }
+                clean_cache.insert(cache_key, ());
+            }
+        }
+
+        for (name, cmd) in new_startups {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            last_use = Instant::now();
+            if let Some(target) = extract_exe_path(&cmd) {
+                if self_exe.as_ref().is_some_and(|s| s == &target) {
+                    continue;
+                }
+                let mut finding = None;
+                if let Some(eng) = engine.as_ref() {
+                    if let Ok((hit, _)) = eng.file(&target, "Startup guard", &stop) {
+                        finding = hit;
+                    }
+                }
+                if finding.is_none() && !is_system_or_program_dir(&target) {
+                    let digest = format!(
+                        "{:x}",
+                        Sha256::digest(format!("startup:{name}:{cmd}").as_bytes())
+                    );
+                    finding = Some(Finding {
+                        path: target,
+                        digest,
+                        name: format!("New Windows startup program: {name}"),
+                        confirmed: false,
+                        at: store::now(),
+                        origin: "Startup guard".into(),
+                        detail: format!("Added to Windows startup: {cmd}"),
+                    });
+                }
+                if let Some(f) = finding {
+                    save_and_alert(&root, f, None, &counters);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn detects_disguised_double_extensions() {
+        assert!(double_extension(Path::new("invoice.pdf.exe")));
+        assert!(double_extension(Path::new("photo.JPG.scr")));
+        assert!(!double_extension(Path::new("Serra.exe")));
+        assert!(!double_extension(Path::new("report.pdf")));
+    }
+}
