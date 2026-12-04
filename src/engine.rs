@@ -16,7 +16,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-const CONTENT: usize = 32 * 1024 * 1024;
+pub const CONTENT: usize = 32 * 1024 * 1024;
 const EXPANDED: usize = 48 * 1024 * 1024;
 const EICAR: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 pub const FIXTURE: &[u8] = b"Serra harmless detection fixture v1\n";
@@ -96,7 +96,7 @@ impl Engine {
         })
     }
     pub fn is_allowed(&self, path: &Path) -> bool {
-        self.allowlist.iter().any(|entry| path.starts_with(entry))
+        store::path_allowed(&self.allowlist, path)
     }
     fn virustotal(&self, digest: &str, cancel: &AtomicBool) -> Option<Hit> {
         if self.vt_key.is_empty() || cancel.load(Ordering::Relaxed) {
@@ -263,6 +263,42 @@ impl Engine {
         }
         Ok(candidate)
     }
+    pub fn scan_bytes(
+        &self,
+        path: &Path,
+        bytes: Option<&[u8]>,
+        digest: &str,
+        origin: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Finding>> {
+        let mut budget = Budget {
+            bytes: EXPANDED,
+            entries: 128,
+            limited: bytes.is_none(),
+        };
+        let mut hit = if let Some(raw) = bytes {
+            self.content(raw, digest, 0, &mut budget, cancel)?
+        } else {
+            self.known(digest)
+        };
+        if !hit.as_ref().is_some_and(|h| h.confirmed) {
+            if let Some(mut vt) = self.virustotal(digest, cancel) {
+                if hit.is_some() {
+                    vt.confirmed = true;
+                }
+                hit = Some(vt);
+            }
+        }
+        Ok(hit.map(|h| Finding {
+            path: path.to_owned(),
+            digest: digest.to_owned(),
+            name: h.label,
+            confirmed: h.confirmed,
+            at: store::now(),
+            origin: origin.into(),
+            detail: String::new(),
+        }))
+    }
     pub fn file(
         &self,
         path: &Path,
@@ -272,6 +308,15 @@ impl Engine {
         if self.is_allowed(path) {
             return Ok((None, false));
         }
+        let (hit, _, limited) = self.file_with_digest(path, origin, cancel)?;
+        Ok((hit, limited))
+    }
+    pub fn file_with_digest(
+        &self,
+        path: &Path,
+        origin: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Option<Finding>, String, bool)> {
         let before = store::regular(path)?;
         let mut file = File::open(path)?;
         let mut hash = Sha256::new();
@@ -331,13 +376,14 @@ impl Engine {
         Ok((
             hit.map(|h| Finding {
                 path: path.to_owned(),
-                digest,
+                digest: digest.clone(),
                 name: h.label,
                 confirmed: h.confirmed,
                 at: store::now(),
                 origin: origin.into(),
                 detail: String::new(),
             }),
+            digest,
             budget.limited,
         ))
     }

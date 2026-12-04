@@ -145,7 +145,7 @@ impl Config {
         }
     }
     pub fn is_allowed(&self, path: &Path) -> bool {
-        self.allowlist.iter().any(|entry| path.starts_with(entry))
+        path_allowed(&self.allowlist, path)
     }
     pub fn load(root: &Path) -> Result<Self> {
         let p = root.join("settings.json");
@@ -221,6 +221,74 @@ impl Finding {
             self,
         )
     }
+    pub fn remove(&self, root: &Path) -> Result<()> {
+        let p = root.join("findings").join(format!("{}.json", self.id()));
+        if p.exists() {
+            fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+}
+fn normalized_path_parts(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Path::new(trimmed)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Prefix(p) => {
+                Some(p.as_os_str().to_string_lossy().to_ascii_lowercase())
+            }
+            std::path::Component::RootDir => None,
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            std::path::Component::CurDir => None,
+            std::path::Component::ParentDir => Some("..".into()),
+        })
+        .collect()
+}
+pub fn path_matches_entry(path: &Path, entry: &Path) -> bool {
+    let e = normalized_path_parts(entry);
+    if e.is_empty() {
+        return false;
+    }
+    let p = normalized_path_parts(path);
+    p.len() >= e.len() && p[..e.len()] == e[..]
+}
+pub fn path_allowed(allowlist: &[PathBuf], path: &Path) -> bool {
+    allowlist.iter().any(|entry| path_matches_entry(path, entry))
+}
+pub fn shorten_path(path: &Path) -> String {
+    use std::path::Component;
+    let raw = path.to_string_lossy();
+    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut prefix = String::new();
+    let mut has_root = false;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(cleaned).components() {
+        match comp {
+            Component::Prefix(p) => prefix = p.as_os_str().to_string_lossy().into_owned(),
+            Component::RootDir => has_root = true,
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => parts.push(".".into()),
+            Component::ParentDir => parts.push("..".into()),
+        }
+    }
+    if parts.len() <= 4 {
+        return cleaned.to_owned();
+    }
+    let sep = if has_root || !prefix.is_empty() {
+        "\\"
+    } else {
+        "/"
+    };
+    let head = if has_root {
+        format!("{prefix}{sep}{}", parts[..2].join(sep))
+    } else if !prefix.is_empty() {
+        format!("{prefix}{}", parts[..2].join(sep))
+    } else {
+        parts[..2].join(sep)
+    };
+    let tail = parts[parts.len() - 2..].join(sep);
+    format!("{head}{sep}...{sep}{tail}")
 }
 pub fn items<T: DeserializeOwned>(dir: &Path) -> Vec<T> {
     fs::read_dir(dir)
@@ -238,4 +306,59 @@ pub fn regular(p: &Path) -> Result<fs::Metadata> {
         "Not a regular local file"
     );
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_path_keeps_short_paths() {
+        assert_eq!(
+            shorten_path(Path::new(r"C:\Users\Admin\Downloads")),
+            r"C:\Users\Admin\Downloads"
+        );
+        assert_eq!(
+            shorten_path(Path::new(r"C:\Users\Admin\Downloads\file.exe")),
+            r"C:\Users\Admin\Downloads\file.exe"
+        );
+    }
+
+    #[test]
+    fn shorten_path_middle_ellipsis_first_two_and_last_two() {
+        assert_eq!(
+            shorten_path(Path::new(
+                r"C:\Users\Administrator\AppData\Local\Programs\MyApp\Cache"
+            )),
+            r"C:\Users\Administrator\...\MyApp\Cache"
+        );
+        assert_eq!(
+            shorten_path(Path::new(
+                r"G:\G Cortana\Projects\halo2-decompiled\build\game\obj"
+            )),
+            r"G:\G Cortana\Projects\...\game\obj"
+        );
+        assert_eq!(
+            shorten_path(Path::new(r"\\?\C:\A\B\C\D\E")),
+            r"C:\A\B\...\D\E"
+        );
+    }
+
+    #[test]
+    fn path_matching_is_case_insensitive_and_component_safe() {
+        let allow = vec![PathBuf::from(r"G:\G Cortana\Projects\Serra")];
+        assert!(path_allowed(&allow, Path::new(r"g:\g cortana\projects\serra")));
+        assert!(path_allowed(
+            &allow,
+            Path::new(r"G:\G Cortana\Projects\Serra\target\release\serra.exe")
+        ));
+        assert!(path_allowed(
+            &allow,
+            Path::new(r"\\?\G:\G Cortana\Projects\Serra\src")
+        ));
+        assert!(!path_allowed(
+            &allow,
+            Path::new(r"G:\G Cortana\Projects\Serra2\src")
+        ));
+    }
 }

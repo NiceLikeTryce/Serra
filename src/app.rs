@@ -49,11 +49,42 @@ enum ProtectionTab {
 enum FindingsTab {
     Review,
     Quarantine,
+    Whitelist,
 }
 enum Message {
     Progress(Report, PathBuf),
     Scanned(Result<Report>),
+    FindingsScanned(Result<FindingsScanSummary>),
     Done(Result<String>),
+}
+#[derive(Clone)]
+enum ScannedSource {
+    Review(Finding),
+    Vault(Entry),
+}
+#[derive(Clone)]
+struct FindingsScanItem {
+    path: PathBuf,
+    file_digest: Option<String>,
+    threats: Vec<Finding>,
+    files_checked: u64,
+    source: ScannedSource,
+    selected: bool,
+}
+struct FindingsScanSummary {
+    items: Vec<FindingsScanItem>,
+    files_checked: u64,
+    threats_found: u64,
+    skipped: u64,
+    cancelled: bool,
+    expanded: bool,
+    layout_epoch: u64,
+}
+#[derive(Clone, Copy)]
+enum FindingsPopupAction {
+    Whitelist,
+    Restore,
+    Quarantine,
 }
 enum Confirm {
     Isolate(Finding),
@@ -97,9 +128,65 @@ pub struct App {
     progress: Option<(Report, PathBuf)>,
     bg_scan: Option<engine::ActiveScan>,
     vt_picker: Option<VtPicker>,
+    scan_popup: Option<FindingsScanSummary>,
     cancel: Arc<AtomicBool>,
     confirm: Option<Confirm>,
     exit: bool,
+}
+fn finding_title(name: &str) -> &str {
+    if name == "Rapid bulk file changes detected" {
+        "Rapid changes detected"
+    } else {
+        name
+    }
+}
+fn is_directory_finding(f: &Finding) -> bool {
+    f.path.is_dir() || f.digest.starts_with("burst-")
+}
+fn finding_directory(f: &Finding) -> PathBuf {
+    if is_directory_finding(f) {
+        f.path.clone()
+    } else {
+        f.path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| f.path.clone())
+    }
+}
+fn fit_path_for_width(ui: &egui::Ui, path: &std::path::Path, max_width: f32) -> String {
+    let raw = path.display().to_string();
+    let full = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let full_width = ui.fonts(|f| {
+        f.layout_no_wrap(full.to_owned(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    if full_width <= max_width.max(0.) {
+        full.to_owned()
+    } else {
+        store::shorten_path(path)
+    }
+}
+fn fit_detail_for_width(
+    ui: &egui::Ui,
+    detail: &str,
+    path: &std::path::Path,
+    max_width: f32,
+) -> String {
+    let font = egui::FontId::proportional(13.);
+    let full_width = ui.fonts(|f| {
+        f.layout_no_wrap(detail.to_owned(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    if full_width <= max_width.max(0.) {
+        detail.to_owned()
+    } else {
+        let full_path = path.display().to_string();
+        let short_path = store::shorten_path(path);
+        detail.replace(&full_path, &short_path)
+    }
 }
 fn when(t: u64) -> String {
     if t == 0 {
@@ -147,6 +234,7 @@ impl App {
             progress: None,
             bg_scan: None,
             vt_picker: None,
+            scan_popup: None,
             cancel: Arc::new(AtomicBool::new(false)),
             confirm: None,
             exit: false,
@@ -1221,66 +1309,647 @@ impl App {
             }
         });
     }
-    fn findings(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if d::segment(
-                ui,
-                &format!("Needs review ({})", self.findings.len()),
-                self.findings_tab == FindingsTab::Review,
-            ) {
-                self.findings_tab = FindingsTab::Review;
+    fn remove_finding(&mut self, finding: &Finding) {
+        let result = finding.remove(&self.root).map(|()| "Finding removed.".into());
+        self.refresh();
+        self.feedback(result);
+    }
+    fn clear_findings(&mut self) {
+        let items: Vec<_> = self.findings.clone();
+        let mut errors = 0usize;
+        for f in &items {
+            if f.remove(&self.root).is_err() {
+                errors += 1;
             }
-            if d::segment(
-                ui,
-                &format!("Quarantine ({})", self.vault.len()),
-                self.findings_tab == FindingsTab::Quarantine,
-            ) {
-                self.findings_tab = FindingsTab::Quarantine;
+        }
+        self.refresh();
+        if errors > 0 {
+            self.feedback(Err(anyhow::anyhow!(
+                "Could not remove {errors} finding(s)."
+            )));
+        } else {
+            self.feedback(Ok("Cleared all findings.".into()));
+        }
+    }
+    fn whitelist_directory(&mut self, dir: PathBuf) {
+        if !store::path_allowed(&self.config.allowlist, &dir) {
+            self.config.allowlist.push(dir.clone());
+        }
+        let matching: Vec<_> = self
+            .findings
+            .iter()
+            .filter(|f| store::path_matches_entry(&f.path, &dir))
+            .cloned()
+            .collect();
+        for f in &matching {
+            let _ = f.remove(&self.root);
+        }
+        self.persist();
+        self.refresh();
+        if !self.failed {
+            self.notice = format!("Whitelisted {}.", store::shorten_path(&dir));
+        }
+    }
+    fn remove_whitelist_entry(&mut self, index: usize) {
+        if index < self.config.allowlist.len() {
+            let removed = self.config.allowlist.remove(index);
+            self.persist();
+            if !self.failed {
+                self.notice = format!("Removed {} from whitelist.", store::shorten_path(&removed));
             }
+        }
+    }
+    fn scan_all_findings(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        if self.findings.is_empty() && self.vault.is_empty() {
+            self.feedback(Ok("No findings or quarantined files to scan.".into()));
+            return;
+        }
+        if self.update.rules == 0 {
+            self.page = Page::Settings;
+            self.failed = true;
+            self.notice = "Download threat definitions before starting a scan.".into();
+            return;
+        }
+        self.notice.clear();
+        self.scan_popup = None;
+        self.job = Some("Scanning findings".into());
+        self.progress = Some((
+            Report {
+                kind: "Scanning findings".into(),
+                ..Default::default()
+            },
+            PathBuf::new(),
+        ));
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let review_items = self.findings.clone();
+        let vault_items = self.vault.clone();
+        let (root, cancel, tx, ctx) = (
+            self.root.clone(),
+            self.cancel.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        thread::spawn(move || {
+            let outcome = (|| -> Result<FindingsScanSummary> {
+                let engine = engine::Engine::open(&root)?;
+                let mut report = Report {
+                    kind: "Scanning findings".into(),
+                    at: store::now(),
+                    ..Default::default()
+                };
+                let mut items = Vec::new();
+                let mut last_send = Instant::now() - Duration::from_secs(1);
+
+                for f in review_items {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break;
+                    }
+                    let mut threats = Vec::new();
+                    let mut file_digest = None;
+                    let mut checked_here = 0u64;
+
+                    if f.path.is_file() {
+                        if last_send.elapsed() >= Duration::from_millis(80) {
+                            let _ = tx.send(Message::Progress(report.clone(), f.path.clone()));
+                            ctx.request_repaint();
+                            last_send = Instant::now();
+                        }
+                        match engine.file_with_digest(&f.path, "Findings scan", &cancel) {
+                            Ok((hit, digest, limited)) => {
+                                checked_here += 1;
+                                report.scanned += 1;
+                                if limited {
+                                    report.limited += 1;
+                                }
+                                file_digest = Some(digest);
+                                if let Some(h) = hit {
+                                    report.detected += 1;
+                                    threats.push(h);
+                                }
+                            }
+                            Err(_) if cancel.load(Ordering::Relaxed) => {
+                                report.cancelled = true;
+                                break;
+                            }
+                            Err(_) => {
+                                report.skipped += 1;
+                            }
+                        }
+                    } else if f.path.is_dir() {
+                        let walker = walkdir::WalkDir::new(&f.path)
+                            .follow_root_links(false)
+                            .follow_links(false)
+                            .into_iter()
+                            .filter_entry(|e| {
+                                !e.path().starts_with(&root)
+                                    && std::fs::symlink_metadata(e.path())
+                                        .is_ok_and(|m| !platform::reparse(&m))
+                            });
+                        for entry in walker {
+                            if cancel.load(Ordering::Relaxed) {
+                                report.cancelled = true;
+                                break;
+                            }
+                            let Ok(entry) = entry else {
+                                report.skipped += 1;
+                                continue;
+                            };
+                            if !entry.file_type().is_file() {
+                                continue;
+                            }
+                            if last_send.elapsed() >= Duration::from_millis(80) {
+                                let _ = tx.send(Message::Progress(
+                                    report.clone(),
+                                    entry.path().to_path_buf(),
+                                ));
+                                ctx.request_repaint();
+                                last_send = Instant::now();
+                            }
+                            match engine.file_with_digest(entry.path(), "Findings scan", &cancel) {
+                                Ok((hit, _, limited)) => {
+                                    checked_here += 1;
+                                    report.scanned += 1;
+                                    if limited {
+                                        report.limited += 1;
+                                    }
+                                    if let Some(h) = hit {
+                                        report.detected += 1;
+                                        threats.push(h);
+                                    }
+                                }
+                                Err(_) if cancel.load(Ordering::Relaxed) => {
+                                    report.cancelled = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    report.skipped += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        report.skipped += 1;
+                    }
+
+                    items.push(FindingsScanItem {
+                        path: f.path.clone(),
+                        file_digest,
+                        threats,
+                        files_checked: checked_here,
+                        source: ScannedSource::Review(f),
+                        selected: true,
+                    });
+                    if report.cancelled {
+                        break;
+                    }
+                }
+
+                for e in vault_items {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break;
+                    }
+                    if last_send.elapsed() >= Duration::from_millis(80) {
+                        let _ = tx.send(Message::Progress(report.clone(), e.finding.path.clone()));
+                        ctx.request_repaint();
+                        last_send = Instant::now();
+                    }
+                    let mut threats = Vec::new();
+                    let mut checked_here = 0u64;
+                    match vault::read_decrypted(&root, &e, engine::CONTENT) {
+                        Ok((raw, digest)) => {
+                            match engine.scan_bytes(
+                                &e.finding.path,
+                                raw.as_deref(),
+                                &digest,
+                                "Findings scan",
+                                &cancel,
+                            ) {
+                                Ok(hit) => {
+                                    checked_here += 1;
+                                    report.scanned += 1;
+                                    if let Some(h) = hit {
+                                        report.detected += 1;
+                                        threats.push(h);
+                                    }
+                                }
+                                Err(_) if cancel.load(Ordering::Relaxed) => {
+                                    report.cancelled = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    report.skipped += 1;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            report.skipped += 1;
+                        }
+                    }
+                    items.push(FindingsScanItem {
+                        path: e.finding.path.clone(),
+                        file_digest: Some(e.finding.digest.clone()),
+                        threats,
+                        files_checked: checked_here,
+                        source: ScannedSource::Vault(e),
+                        selected: true,
+                    });
+                }
+
+                Ok(FindingsScanSummary {
+                    items,
+                    files_checked: report.scanned,
+                    threats_found: report.detected,
+                    skipped: report.skipped,
+                    cancelled: report.cancelled,
+                    expanded: false,
+                    layout_epoch: 0,
+                })
+            })();
+            let _ = tx.send(Message::FindingsScanned(outcome));
+            ctx.request_repaint();
         });
+    }
+    fn apply_findings_popup_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: FindingsPopupAction,
+        items: Vec<FindingsScanItem>,
+    ) {
+        let chosen: Vec<_> = items.into_iter().filter(|i| i.selected).collect();
+        if chosen.is_empty() {
+            return;
+        }
+        match action {
+            FindingsPopupAction::Whitelist => {
+                let mut added_dirs: Vec<PathBuf> = Vec::new();
+                let mut vault_to_restore: Vec<Entry> = Vec::new();
+                for item in &chosen {
+                    let dir = match &item.source {
+                        ScannedSource::Review(f) => finding_directory(f),
+                        ScannedSource::Vault(e) => {
+                            vault_to_restore.push(e.clone());
+                            e.finding
+                                .path
+                                .parent()
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_else(|| e.finding.path.clone())
+                        }
+                    };
+                    if !store::path_allowed(&self.config.allowlist, &dir) {
+                        self.config.allowlist.push(dir.clone());
+                    }
+                    added_dirs.push(dir);
+                }
+                let matching: Vec<_> = self
+                    .findings
+                    .iter()
+                    .filter(|f| {
+                        added_dirs
+                            .iter()
+                            .any(|dir| store::path_matches_entry(&f.path, dir))
+                    })
+                    .cloned()
+                    .collect();
+                for f in &matching {
+                    let _ = f.remove(&self.root);
+                }
+                self.persist();
+                self.refresh();
+                if vault_to_restore.is_empty() {
+                    if !self.failed {
+                        self.notice =
+                            format!("Whitelisted {} selected item(s).", chosen.len());
+                    }
+                } else {
+                    let root = self.root.clone();
+                    let total = chosen.len();
+                    self.task(ctx, "Whitelisting", move || {
+                        let mut restored = 0usize;
+                        let mut errors = Vec::new();
+                        for e in vault_to_restore {
+                            match vault::resolve(&root, &e, true) {
+                                Ok(()) => restored += 1,
+                                Err(err) => {
+                                    errors.push(format!("{}: {err}", e.finding.path.display()))
+                                }
+                            }
+                        }
+                        if let Some(first) = errors.first() {
+                            anyhow::bail!(
+                                "Whitelisted {total} item(s); restored {restored}, {} failed. {first}",
+                                errors.len()
+                            );
+                        }
+                        Ok(format!(
+                            "Whitelisted {total} item(s) and restored {restored} quarantined file(s)."
+                        ))
+                    });
+                }
+            }
+            FindingsPopupAction::Restore => {
+                let mut review_cleared = 0usize;
+                let mut vault_to_restore: Vec<Entry> = Vec::new();
+                for item in chosen {
+                    match item.source {
+                        ScannedSource::Review(f) => {
+                            if f.remove(&self.root).is_ok() {
+                                review_cleared += 1;
+                            }
+                        }
+                        ScannedSource::Vault(e) => vault_to_restore.push(e),
+                    }
+                }
+                self.refresh();
+                if vault_to_restore.is_empty() {
+                    self.feedback(Ok(format!(
+                        "Kept and cleared {review_cleared} finding(s)."
+                    )));
+                } else {
+                    let root = self.root.clone();
+                    self.task(ctx, "Restoring", move || {
+                        let mut restored = 0usize;
+                        let mut errors = Vec::new();
+                        for e in vault_to_restore {
+                            match vault::resolve(&root, &e, true) {
+                                Ok(()) => restored += 1,
+                                Err(err) => {
+                                    errors.push(format!("{}: {err}", e.finding.path.display()))
+                                }
+                            }
+                        }
+                        if let Some(first) = errors.first() {
+                            anyhow::bail!(
+                                "Restored {restored} file(s); {} failed. {first}",
+                                errors.len()
+                            );
+                        }
+                        if review_cleared > 0 {
+                            Ok(format!(
+                                "Restored {restored} quarantined file(s) and cleared {review_cleared} finding(s)."
+                            ))
+                        } else {
+                            Ok(format!("Restored {restored} file(s)."))
+                        }
+                    });
+                }
+            }
+            FindingsPopupAction::Quarantine => {
+                let root = self.root.clone();
+                self.task(ctx, "Quarantining", move || {
+                    let mut quarantined = 0usize;
+                    let mut already_in_vault = 0usize;
+                    let mut skipped_dirs = 0usize;
+                    let mut errors = Vec::new();
+                    for item in chosen {
+                        match item.source {
+                            ScannedSource::Vault(_) => {
+                                already_in_vault += 1;
+                            }
+                            ScannedSource::Review(f) => {
+                                if !item.threats.is_empty() {
+                                    let mut all_ok = true;
+                                    for hit in item.threats {
+                                        match vault::isolate(&root, &hit) {
+                                            Ok(()) => quarantined += 1,
+                                            Err(err) => {
+                                                all_ok = false;
+                                                errors.push(format!(
+                                                    "{}: {err}",
+                                                    hit.path.display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if all_ok {
+                                        let _ = f.remove(&root);
+                                    }
+                                } else if f.path.is_file() {
+                                    let mut hit = f.clone();
+                                    if let Some(digest) = item.file_digest {
+                                        hit.digest = digest;
+                                    }
+                                    match vault::isolate(&root, &hit) {
+                                        Ok(()) => {
+                                            let _ = f.remove(&root);
+                                            quarantined += 1;
+                                        }
+                                        Err(err) => {
+                                            errors.push(format!("{}: {err}", f.path.display()));
+                                        }
+                                    }
+                                } else {
+                                    skipped_dirs += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(first) = errors.first() {
+                        anyhow::bail!(
+                            "Quarantined {quarantined} file(s); {} failed. {first}",
+                            errors.len()
+                        );
+                    }
+                    let mut parts = Vec::new();
+                    if quarantined > 0 {
+                        parts.push(format!("Quarantined {quarantined} file(s)"));
+                    }
+                    if already_in_vault > 0 {
+                        parts.push(format!("kept {already_in_vault} in quarantine"));
+                    }
+                    if skipped_dirs > 0 {
+                        parts.push(format!(
+                            "skipped {skipped_dirs} clean folder(s) with no threats"
+                        ));
+                    }
+                    if parts.is_empty() {
+                        Ok("No files to quarantine.".into())
+                    } else {
+                        Ok(format!("{}.", parts.join(", ")))
+                    }
+                });
+            }
+        }
+    }
+    fn findings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut start_scan_all = false;
+        ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if d::segment(
+                    ui,
+                    &format!("Needs review ({})", self.findings.len()),
+                    self.findings_tab == FindingsTab::Review,
+                ) {
+                    self.findings_tab = FindingsTab::Review;
+                }
+                if d::segment(
+                    ui,
+                    &format!("Quarantine ({})", self.vault.len()),
+                    self.findings_tab == FindingsTab::Quarantine,
+                ) {
+                    self.findings_tab = FindingsTab::Quarantine;
+                }
+                if d::segment(
+                    ui,
+                    &format!("Whitelist ({})", self.config.allowlist.len()),
+                    self.findings_tab == FindingsTab::Whitelist,
+                ) {
+                    self.findings_tab = FindingsTab::Whitelist;
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let can_scan =
+                    self.job.is_none() && (!self.findings.is_empty() || !self.vault.is_empty());
+                ui.add_enabled_ui(can_scan, |ui| {
+                    if d::primary(ui, "Scan all")
+                        .on_hover_text("Scan all findings and quarantined files for viruses")
+                        .clicked()
+                    {
+                        start_scan_all = true;
+                    }
+                });
+            });
+        });
+        if start_scan_all {
+            self.scan_all_findings(ctx);
+        }
+        if self.job.as_deref() == Some("Scanning findings") {
+            ui.add_space(4.);
+            d::card(ui).show(ui, |ui| {
+                d::stretch(ui);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let checked = self
+                        .progress
+                        .as_ref()
+                        .map(|(r, _)| r.scanned)
+                        .unwrap_or(0);
+                    let found = self
+                        .progress
+                        .as_ref()
+                        .map(|(r, _)| r.detected)
+                        .unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Scanning for viruses · {checked} files checked · {found} threat(s)"
+                        ))
+                        .font(d::bold(13.5)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if d::ghost_button(ui, "Cancel", true).clicked() {
+                            self.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                });
+                if let Some((_, p)) = &self.progress {
+                    if !p.as_os_str().is_empty() {
+                        let shown = fit_path_for_width(ui, p, ui.available_width());
+                        d::note(ui, shown);
+                    }
+                }
+            });
+        }
         ui.add_space(4.);
         match self.findings_tab {
             FindingsTab::Review => {
+                let mut remove_one: Option<Finding> = None;
+                let mut whitelist_dir: Option<PathBuf> = None;
+                let mut clear_all = false;
                 d::card(ui).show(ui, |ui| {
                     d::stretch(ui);
                     if self.findings.is_empty() {
                         d::note(ui, "No files awaiting review.");
                         return;
                     }
+                    if self.findings.len() > 1 {
+                        ui.horizontal(|ui| {
+                            d::note(ui, format!("{} items", self.findings.len()));
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if d::ghost_button(ui, "Remove all", true)
+                                    .on_hover_text("Clear all findings from this list")
+                                    .clicked()
+                                {
+                                    clear_all = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
                     for (idx, f) in self.findings.iter().take(100).enumerate() {
                         if idx > 0 {
                             ui.separator();
                         }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&f.name).font(d::bold(14.)));
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        self.job.is_none(),
-                                        egui::Button::new("Quarantine"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.confirm = Some(Confirm::Isolate(f.clone()));
-                                }
+                        let dir = finding_directory(f);
+                        let is_dir = is_directory_finding(f);
+                        let full_path = f.path.display().to_string();
+                        ui.push_id(f.id(), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(finding_title(&f.name)).font(d::bold(14.)));
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if d::ghost_button(ui, "Remove", true)
+                                        .on_hover_text("Remove from findings")
+                                        .clicked()
+                                    {
+                                        remove_one = Some(f.clone());
+                                    }
+                                    if d::subtle_button(ui, "Whitelist")
+                                        .on_hover_text(format!("Whitelist {}", dir.display()))
+                                        .clicked()
+                                    {
+                                        whitelist_dir = Some(dir.clone());
+                                    }
+                                    if !is_dir {
+                                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                            if d::subtle_button(ui, "Quarantine").clicked() {
+                                                self.confirm = Some(Confirm::Isolate(f.clone()));
+                                            }
+                                        });
+                                    }
+                                });
                             });
+                            let shown_path =
+                                fit_path_for_width(ui, &f.path, ui.available_width());
+                            ui.add(egui::Label::new(&shown_path).truncate())
+                                .on_hover_text(&full_path);
+                            d::note(
+                                ui,
+                                format!(
+                                    "{} · {}{}",
+                                    f.origin,
+                                    when(f.at),
+                                    if f.confirmed { " · Confirmed" } else { "" }
+                                ),
+                            );
+                            if !f.detail.is_empty() {
+                                let shown_detail = fit_detail_for_width(
+                                    ui,
+                                    &f.detail,
+                                    &f.path,
+                                    ui.available_width(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&shown_detail)
+                                            .size(13.)
+                                            .color(ui.visuals().warn_fg_color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&f.detail);
+                            }
                         });
-                        ui.add(egui::Label::new(f.path.display().to_string()).truncate())
-                            .on_hover_text(f.path.display().to_string());
-                        d::note(
-                            ui,
-                            format!(
-                                "{} · {}{}",
-                                f.origin,
-                                when(f.at),
-                                if f.confirmed { " · Confirmed" } else { "" }
-                            ),
-                        );
-                        if !f.detail.is_empty() {
-                            ui.colored_label(ui.visuals().warn_fg_color, &f.detail);
-                        }
                     }
                 });
+                if clear_all {
+                    self.clear_findings();
+                } else if let Some(dir) = whitelist_dir {
+                    self.whitelist_directory(dir);
+                } else if let Some(f) = remove_one {
+                    self.remove_finding(&f);
+                }
             }
             FindingsTab::Quarantine => {
                 d::card(ui).show(ui, |ui| {
@@ -1349,7 +2018,7 @@ impl App {
                                         )
                                         .font(d::bold(14.)),
                                     )
-                                    .on_hover_text(&e.finding.name)
+                                    .on_hover_text(finding_title(&e.finding.name))
                                     .changed()
                                 {
                                     if checked {
@@ -1382,10 +2051,74 @@ impl App {
                                 }
                             });
                         });
-                        ui.add(egui::Label::new(e.finding.path.display().to_string()).truncate())
-                            .on_hover_text(e.finding.path.display().to_string());
+                        let full_path = e.finding.path.display().to_string();
+                        let shown_path =
+                            fit_path_for_width(ui, &e.finding.path, ui.available_width());
+                        ui.add(egui::Label::new(shown_path).truncate())
+                            .on_hover_text(full_path);
                     }
                 });
+            }
+            FindingsTab::Whitelist => {
+                let mut add_folder: Option<PathBuf> = None;
+                let mut remove_idx: Option<usize> = None;
+                d::card(ui).show(ui, |ui| {
+                    d::stretch(ui);
+                    ui.horizontal(|ui| {
+                        d::note(
+                            ui,
+                            "Whitelisted directories are skipped by scans and live monitoring.",
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if d::subtle_button(ui, "+ Add folder").clicked() {
+                                add_folder = rfd::FileDialog::new().pick_folder();
+                            }
+                        });
+                    });
+                    if self.config.allowlist.is_empty() {
+                        ui.add_space(4.);
+                        d::note(ui, "No whitelisted directories yet.");
+                    } else {
+                        for (i, p) in self.config.allowlist.iter().enumerate() {
+                            ui.separator();
+                            let full_path = p.display().to_string();
+                            ui.push_id(("whitelist_row", i), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if d::ghost_button(ui, "Remove", true)
+                                                .on_hover_text("Remove from whitelist")
+                                                .clicked()
+                                            {
+                                                remove_idx = Some(i);
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    let shown_path = fit_path_for_width(
+                                                        ui,
+                                                        p,
+                                                        ui.available_width(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(shown_path).truncate(),
+                                                    )
+                                                    .on_hover_text(full_path);
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        }
+                    }
+                });
+                if let Some(folder) = add_folder {
+                    self.whitelist_directory(folder);
+                } else if let Some(i) = remove_idx {
+                    self.remove_whitelist_entry(i);
+                }
             }
         }
     }
@@ -1621,6 +2354,17 @@ impl eframe::App for App {
                     }));
                     self.refresh();
                 }
+                Message::FindingsScanned(r) => {
+                    self.job = None;
+                    self.progress = None;
+                    match r {
+                        Ok(summary) => {
+                            self.scan_popup = Some(summary);
+                        }
+                        Err(e) => self.feedback(Err(e)),
+                    }
+                    self.refresh();
+                }
                 Message::Done(r) => {
                     self.job = None;
                     self.progress = None;
@@ -1703,7 +2447,9 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(960.));
+                        if self.page != Page::Findings {
+                            ui.set_max_width(ui.available_width().min(960.));
+                        }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(self.page.name()).font(d::bold(26.)));
                             if let Some(job) = &self.job {
@@ -1757,12 +2503,252 @@ impl eframe::App for App {
                             Page::Home => self.home(ui, ctx),
                             Page::Scan => self.scanner(ui, ctx),
                             Page::Protection => self.protection(ui),
-                            Page::Findings => self.findings(ui),
+                            Page::Findings => self.findings(ui, ctx),
                             Page::Settings => self.settings(ui, ctx),
                         }
                     });
             });
         d::window_outline(ctx, palette);
+        if self.scan_popup.is_some() {
+            let mut close_popup = false;
+            let mut chosen_action: Option<FindingsPopupAction> = None;
+            let mut toggle_expand = false;
+            let screen = ctx.screen_rect();
+            let backdrop_fill = if ctx.style().visuals.dark_mode {
+                egui::Color32::from_black_alpha(150)
+            } else {
+                egui::Color32::from_black_alpha(85)
+            };
+            egui::Area::new(egui::Id::new("findings_scan_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 0., backdrop_fill);
+                });
+            let (expanded, layout_epoch) = {
+                let s = self.scan_popup.as_ref().unwrap();
+                (s.expanded, s.layout_epoch)
+            };
+            let max_w = (screen.width() - 32.).max(440.);
+            let max_h = (screen.height() - 64.).max(300.);
+            let target_size = if expanded {
+                egui::vec2((screen.width() - 48.).max(540.), (screen.height() - 88.).max(390.))
+            } else {
+                egui::vec2(540.0_f32.min(max_w), 390.0_f32.min(max_h))
+            };
+            let default_pos = egui::pos2(
+                (screen.center().x - target_size.x * 0.5).max(screen.left() + 16.),
+                (screen.center().y - target_size.y * 0.5).max(screen.top() + 32.),
+            );
+            egui::Window::new("Scan results")
+                .id(egui::Id::new(("findings_scan_result_win", layout_epoch)))
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(true)
+                .default_pos(default_pos)
+                .default_size(target_size)
+                .min_size(egui::vec2(420., 280.))
+                .max_size(egui::vec2(max_w, max_h))
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .inner_margin(18)
+                        .corner_radius(14),
+                )
+                .show(ctx, |ui| {
+                    let summary = self.scan_popup.as_mut().unwrap();
+                    ui.horizontal(|ui| {
+                        d::heading(
+                            ui,
+                            if summary.cancelled {
+                                "Scan cancelled"
+                            } else {
+                                "Scan complete"
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let label = if summary.expanded {
+                                "Compact"
+                            } else {
+                                "Expand"
+                            };
+                            if d::ghost_button(ui, label, false)
+                                .on_hover_text(if summary.expanded {
+                                    "Return popup to compact size"
+                                } else {
+                                    "Expand popup to show full file directories"
+                                })
+                                .clicked()
+                            {
+                                toggle_expand = true;
+                            }
+                        });
+                    });
+                    let status_line = if summary.threats_found == 0 {
+                        format!(
+                            "{} file(s) checked · No viruses found{}",
+                            summary.files_checked,
+                            if summary.skipped > 0 {
+                                format!(" · {} skipped", summary.skipped)
+                            } else {
+                                String::new()
+                            }
+                        )
+                    } else {
+                        format!(
+                            "{} file(s) checked · {} threat(s) found{}",
+                            summary.files_checked,
+                            summary.threats_found,
+                            if summary.skipped > 0 {
+                                format!(" · {} skipped", summary.skipped)
+                            } else {
+                                String::new()
+                            }
+                        )
+                    };
+                    if summary.threats_found > 0 {
+                        ui.colored_label(ui.visuals().warn_fg_color, status_line);
+                    } else {
+                        d::note(ui, status_line);
+                    }
+                    ui.add_space(4.);
+                    if summary.items.len() > 1 {
+                        let selected_count = summary.items.iter().filter(|i| i.selected).count();
+                        let mut all = selected_count == summary.items.len();
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut all, "Select all").changed() {
+                                for item in &mut summary.items {
+                                    item.selected = all;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                d::note(
+                                    ui,
+                                    format!("{selected_count} of {} selected", summary.items.len()),
+                                );
+                            });
+                        });
+                        ui.separator();
+                    }
+                    let list_height = (ui.available_height() - 52.).max(120.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("findings_scan_popup_scroll")
+                        .max_height(list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, item) in summary.items.iter_mut().enumerate() {
+                                if idx > 0 {
+                                    ui.separator();
+                                }
+                                let full_path = if item.files_checked > 1 {
+                                    format!(
+                                        "{} ({} files checked)",
+                                        item.path.display(),
+                                        item.files_checked
+                                    )
+                                } else {
+                                    item.path.display().to_string()
+                                };
+                                let in_vault = matches!(item.source, ScannedSource::Vault(_));
+                                let threat_count = item.threats.len();
+                                let status = if threat_count > 0 {
+                                    if threat_count == 1 {
+                                        "Threat detected".to_owned()
+                                    } else {
+                                        format!("{threat_count} threats")
+                                    }
+                                } else if in_vault {
+                                    "Clean · Quarantined".to_owned()
+                                } else {
+                                    "Clean".to_owned()
+                                };
+                                ui.push_id(("scan_popup_item", idx), |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if threat_count > 0 {
+                                                    ui.label(
+                                                        RichText::new(&status)
+                                                            .font(d::bold(12.))
+                                                            .color(palette.accent),
+                                                    );
+                                                } else {
+                                                    d::note(ui, &status);
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.checkbox(&mut item.selected, "");
+                                                        let shown = fit_path_for_width(
+                                                            ui,
+                                                            &item.path,
+                                                            ui.available_width(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(shown).truncate(),
+                                                        )
+                                                        .on_hover_text(&full_path);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        });
+                    ui.add_space(6.);
+                    ui.separator();
+                    ui.add_space(4.);
+                    let any_selected = summary.items.iter().any(|i| i.selected);
+                    ui.horizontal(|ui| {
+                        if d::ghost_button(ui, "Close", false).clicked() {
+                            close_popup = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(any_selected && self.job.is_none(), |ui| {
+                                if d::primary(ui, "Quarantine")
+                                    .on_hover_text(
+                                        "Move selected files or detected threats to Quarantine",
+                                    )
+                                    .clicked()
+                                {
+                                    chosen_action = Some(FindingsPopupAction::Quarantine);
+                                }
+                                if d::subtle_button(ui, "Restore")
+                                    .on_hover_text(
+                                        "Restore quarantined files and clear selected review items",
+                                    )
+                                    .clicked()
+                                {
+                                    chosen_action = Some(FindingsPopupAction::Restore);
+                                }
+                                if d::subtle_button(ui, "Whitelist")
+                                    .on_hover_text(
+                                        "Whitelist selected folders and restore any quarantined items",
+                                    )
+                                    .clicked()
+                                {
+                                    chosen_action = Some(FindingsPopupAction::Whitelist);
+                                }
+                            });
+                        });
+                    });
+                });
+            if close_popup {
+                self.scan_popup = None;
+            } else if toggle_expand {
+                if let Some(summary) = self.scan_popup.as_mut() {
+                    summary.expanded = !summary.expanded;
+                    summary.layout_epoch = summary.layout_epoch.wrapping_add(1);
+                }
+            } else if let Some(action) = chosen_action {
+                if let Some(summary) = self.scan_popup.take() {
+                    self.apply_findings_popup_action(ctx, action, summary.items);
+                }
+            }
+        }
         if self.vt_picker.is_some() {
             let mut cancel_vt = false;
             let mut chosen_files: Option<Vec<PathBuf>> = None;

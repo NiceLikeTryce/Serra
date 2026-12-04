@@ -404,6 +404,27 @@ pub fn primary_button(s: &str) -> egui::Button<'_> {
         .corner_radius(9)
         .min_size(egui::vec2(0., 34.))
 }
+pub fn subtle_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let p = Palette::from_visuals(ui.visuals());
+    let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(p.text))
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .min_size(egui::vec2(0., 28.));
+    ui.add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+pub fn ghost_button(ui: &mut egui::Ui, label: &str, destructive: bool) -> egui::Response {
+    let p = Palette::from_visuals(ui.visuals());
+    let color = if destructive { p.accent } else { p.muted };
+    let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(color))
+        .fill(C::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+        .min_size(egui::vec2(0., 28.));
+    ui.add(btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 pub fn segment(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let p = Palette::from_visuals(ui.visuals());
     let btn = egui::Button::new(

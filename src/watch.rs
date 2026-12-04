@@ -213,7 +213,7 @@ fn scan_worker(
                 Job::Sweep(p, _) => p,
             };
             for path in paths {
-                if !allowed(&path, &root, &scope) {
+                if !allowed(&path, &root, &scope) || cfg.is_allowed(&path) {
                     continue;
                 }
                 if path.is_dir() {
@@ -223,6 +223,7 @@ fn scan_worker(
                         .into_iter()
                         .filter_entry(|e| {
                             !e.path().starts_with(&root)
+                                && !cfg.is_allowed(e.path())
                                 && fs::symlink_metadata(e.path())
                                     .is_ok_and(|m| !platform::reparse(&m))
                         });
@@ -335,6 +336,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
     let mut previous = Health::default();
     let mut last_error = String::new();
     let mut folders = Vec::new();
+    let mut allowlist: Vec<PathBuf> = Vec::new();
     let mut live_enabled = true;
     let mut seen_usb: HashSet<PathBuf> = platform::removable_drives().into_iter().collect();
     let mut last_sched_scan: u64 = store::read(&root.join("scheduled_scan.json")).unwrap_or(0);
@@ -347,6 +349,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
         if Instant::now() >= next {
             let cfg = Config::load(root)?;
             live_enabled = cfg.live_monitor;
+            allowlist = cfg.allowlist.clone();
             if !cfg.auto
                 && !cfg.realtime
                 && !cfg.live_monitor
@@ -476,7 +479,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
         }
         let first = events.recv_timeout(Duration::from_millis(200)).ok();
         for (p, new_name) in first.into_iter().chain(events.try_iter().take(256)) {
-            if !p.starts_with(root) {
+            if !p.starts_with(root) && !store::path_allowed(&allowlist, &p) {
                 if live_enabled {
                     if burst_start.elapsed() > Duration::from_secs(3) {
                         burst_start = Instant::now();
@@ -491,7 +494,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                         let finding = crate::store::Finding {
                             path: sample.clone(),
                             digest: format!("burst-{}", store::now()),
-                            name: "Rapid bulk file changes detected".into(),
+                            name: "Rapid changes detected".into(),
                             confirmed: false,
                             at: store::now(),
                             origin: "Live monitor".into(),

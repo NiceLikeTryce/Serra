@@ -208,6 +208,42 @@ pub fn isolate(root: &Path, hit: &Finding) -> Result<()> {
 pub fn restore_copy(root: &Path, entry: &Entry, dest: &Path) -> Result<()> {
     recover(root, entry, dest, false)
 }
+pub fn read_decrypted(
+    root: &Path,
+    entry: &Entry,
+    max_bytes: usize,
+) -> Result<(Option<Vec<u8>>, String)> {
+    ensure!(entry.key == entry.finding.id(), "Invalid vault entry");
+    let mut src = File::open(root.join("vault").join(format!("{}.sealed", entry.key)))?;
+    let mut hash = Sha256::new();
+    let mut out = Vec::new();
+    let mut keep = true;
+    loop {
+        let mut field = [0; 4];
+        if src.read(&mut field[..1])? == 0 {
+            break;
+        }
+        src.read_exact(&mut field[1..])?;
+        let len = u32::from_le_bytes(field) as usize;
+        ensure!(len > 0 && len < BLOCK + 65536, "Invalid encrypted block");
+        let mut buf = vec![0; len];
+        src.read_exact(&mut buf)?;
+        let raw = crypt(&buf, false)?;
+        hash.update(&raw);
+        if keep {
+            if out.len().saturating_add(raw.len()) <= max_bytes {
+                out.extend_from_slice(&raw);
+            } else {
+                keep = false;
+                out.clear();
+                out.shrink_to_fit();
+            }
+        }
+    }
+    let digest = format!("{:x}", hash.finalize());
+    ensure!(digest == entry.finding.digest, "Recovery checksum mismatch");
+    Ok((if keep { Some(out) } else { None }, digest))
+}
 fn recover(root: &Path, entry: &Entry, dest: &Path, release: bool) -> Result<()> {
     ensure!(entry.key == entry.finding.id(), "Invalid vault entry");
     ensure!(!dest.exists(), "Choose a new filename");
