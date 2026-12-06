@@ -1,6 +1,6 @@
 use crate::{
     definitions, platform,
-    store::{self, Finding, Report},
+    store::{self, Finding, Report, VtReport},
 };
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,8 @@ pub struct Engine {
 struct Hit {
     label: String,
     confirmed: bool,
+    detail: String,
+    vt: Option<VtReport>,
 }
 struct Budget {
     bytes: usize,
@@ -58,25 +60,19 @@ struct Budget {
 }
 fn parse_virustotal_stats(bytes: &[u8]) -> Option<Hit> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let stats = &v["data"]["attributes"]["last_analysis_stats"];
-    let malicious = stats["malicious"].as_u64().unwrap_or(0);
-    let suspicious = stats["suspicious"].as_u64().unwrap_or(0);
-    let undetected = stats["undetected"].as_u64().unwrap_or(0);
-    let harmless = stats["harmless"].as_u64().unwrap_or(0);
-    let total = malicious + suspicious + undetected + harmless;
-    if malicious >= 1 {
-        Some(Hit {
-            label: format!("VirusTotal: {malicious}/{total} engines flagged"),
-            confirmed: malicious >= 3,
-        })
-    } else if suspicious >= 2 {
-        Some(Hit {
-            label: format!("VirusTotal: {suspicious}/{total} engines suspicious"),
-            confirmed: false,
-        })
-    } else {
-        None
+    let report = VtReport::parse_json(&v)?;
+    if !report.is_threat() {
+        return None;
     }
+    let confirmed = report.malicious >= 3;
+    let label = report.headline();
+    let detail = report.short_detail();
+    Some(Hit {
+        label,
+        confirmed,
+        detail,
+        vt: Some(report),
+    })
 }
 impl Engine {
     pub fn open(root: &Path) -> Result<Self> {
@@ -168,6 +164,8 @@ impl Engine {
         Some(Hit {
             label: name,
             confirmed: digest == self.test_hash || digest == EICAR,
+            detail: String::new(),
+            vt: None,
         })
     }
     fn content(
@@ -200,6 +198,8 @@ impl Engine {
             Some(Hit {
                 label: first.name.replace('_', " "),
                 confirmed: independent || known.is_some(),
+                detail: String::new(),
+                vt: None,
             })
         } else {
             known
@@ -296,7 +296,8 @@ impl Engine {
             confirmed: h.confirmed,
             at: store::now(),
             origin: origin.into(),
-            detail: String::new(),
+            detail: h.detail,
+            vt: h.vt,
         }))
     }
     pub fn file(
@@ -381,7 +382,8 @@ impl Engine {
                 confirmed: h.confirmed,
                 at: store::now(),
                 origin: origin.into(),
-                detail: String::new(),
+                detail: h.detail,
+                vt: h.vt,
             }),
             digest,
             budget.limited,
@@ -500,13 +502,12 @@ pub fn scan(
                     break 'count;
                 }
                 if let Ok(e) = item {
-                    if e.file_type().is_file() && counted_files.insert(e.into_path()) {
-                        if count_last.elapsed() >= Duration::from_millis(200) {
+                    if e.file_type().is_file() && counted_files.insert(e.into_path())
+                        && count_last.elapsed() >= Duration::from_millis(200) {
                             progress(&report, Path::new("Counting files…"));
                             write_active(&report, Path::new("Counting files…"));
                             count_last = Instant::now();
                         }
-                    }
                 }
             }
         }
@@ -600,7 +601,7 @@ pub fn scan(
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 batch.push((mtime, e.into_path()));
             }
-            batch.sort_by(|a, b| b.0.cmp(&a.0));
+            batch.sort_by_key(|a| std::cmp::Reverse(a.0));
             for (_, file_path) in batch {
                 if !scan_one(&file_path, &mut report)? {
                     break 'all;

@@ -273,6 +273,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
                     at: store::now(),
                     origin: "Network monitor".into(),
                     detail: format!("{app} connected to known malicious address {ip_str}:{port}."),
+                    vt: None,
                 };
                 let _ = finding.save(&root);
                 tray::alert(false);

@@ -40,7 +40,7 @@ unsafe fn add(h: HWND) {
     let mut n = entry(h);
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = INTERACT;
-    n.hIcon = LoadIconW(GetModuleHandleW(ptr::null()), 1usize as *const u16);
+    n.hIcon = LoadIconW(GetModuleHandleW(ptr::null()), std::ptr::dangling::<u16>());
     n.szTip = text("Serra · Open dashboard");
     Shell_NotifyIconW(NIM_ADD, &n);
 }

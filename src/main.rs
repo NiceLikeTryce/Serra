@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod adblock;
 mod app;
 mod context;
 mod definitions;
@@ -354,6 +355,7 @@ mod tests {
             update_hours: 1,
             update_hour: 9,
             update_minute: 0,
+            ..store::Config::initial()
         };
         cfg.save(&root)?;
         let r = root.clone();
@@ -411,6 +413,7 @@ mod tests {
             update_hour: 9,
             update_minute: 0,
             folders: vec![],
+            ..store::Config::initial()
         };
         cfg.save(&root)?;
         let r = root.clone();
@@ -479,6 +482,7 @@ mod tests {
             update_hours: 1,
             update_hour: 9,
             update_minute: 0,
+            ..store::Config::initial()
         };
         cfg.save(&root)?;
         let r = root.clone();

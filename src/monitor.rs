@@ -137,7 +137,7 @@ pub(crate) fn startup_entries() -> BTreeMap<String, String> {
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             if kind == 1 || kind == 2 {
                 let words: Vec<u16> = data_buf[..data_len as usize]
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .take_while(|&w| w != 0)
                     .collect();
@@ -257,7 +257,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             .collect();
 
         tick = tick.wrapping_add(1);
-        let check_startup = tick % 3 == 0;
+        let check_startup = tick.is_multiple_of(3);
         let mut new_startups = Vec::new();
         if check_startup {
             let now_startup = startup_entries();
@@ -332,6 +332,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
                     at: store::now(),
                     origin: "Live monitor".into(),
                     detail: "Disguised double-extension file launched.".into(),
+                    vt: None,
                 });
             }
             if let Some(f) = finding {
@@ -372,6 +373,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
                         at: store::now(),
                         origin: "Startup guard".into(),
                         detail: format!("Added to Windows startup: {cmd}"),
+                        vt: None,
                     });
                 }
                 if let Some(f) = finding {

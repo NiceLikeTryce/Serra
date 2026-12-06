@@ -1,4 +1,5 @@
 use crate::{
+    adblock::{self, AdBlockMode, AdBlockState},
     context,
     definitions::{self, Update},
     design::{self as d, Icon},
@@ -43,6 +44,7 @@ impl Page {
 enum ProtectionTab {
     Realtime,
     Network,
+    AdBlocker,
     Startup,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +57,7 @@ enum Message {
     Progress(Report, PathBuf),
     Scanned(Result<Report>),
     FindingsScanned(Result<FindingsScanSummary>),
+    VtScanned(Result<context::VtScanSummary>),
     Done(Result<String>),
 }
 #[derive(Clone)]
@@ -115,6 +118,9 @@ pub struct App {
     findings: Vec<Finding>,
     vault: Vec<Entry>,
     net: network::NetSnapshot,
+    adblock: Arc<AdBlockState>,
+    adblock_input: String,
+    adblock_updating: Arc<AtomicBool>,
     startup_items: Vec<startup::StartupItem>,
     extensions: Vec<startup::BrowserExtension>,
     startup_loaded: bool,
@@ -128,6 +134,8 @@ pub struct App {
     progress: Option<(Report, PathBuf)>,
     bg_scan: Option<engine::ActiveScan>,
     vt_picker: Option<VtPicker>,
+    vt_popup: Option<context::VtScanSummary>,
+    detail_popup: Option<Finding>,
     scan_popup: Option<FindingsScanSummary>,
     cancel: Arc<AtomicBool>,
     confirm: Option<Confirm>,
@@ -200,9 +208,158 @@ fn when(t: u64) -> String {
         })
         .unwrap_or_else(|| "Unknown".into())
 }
+fn render_vt_details(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    vt: &store::VtReport,
+    digest: &str,
+    scroll_id: impl std::hash::Hash,
+    max_engines_height: f32,
+) {
+    let palette = d::Palette::from_visuals(ui.visuals());
+    let warn_color = ui.visuals().warn_fg_color;
+    let is_mal = vt.is_flagged();
+    let badge_color = if is_mal { palette.accent } else { warn_color };
+
+    ui.horizontal_wrapped(|ui| {
+        let stats_text = if vt.suspicious > 0 {
+            format!(
+                "{} malicious · {} suspicious · {} clean ({} engines)",
+                vt.malicious,
+                vt.suspicious,
+                vt.undetected + vt.harmless,
+                vt.total
+            )
+        } else {
+            format!(
+                "{} malicious · {} clean ({} engines)",
+                vt.malicious,
+                vt.undetected + vt.harmless,
+                vt.total
+            )
+        };
+        ui.label(RichText::new(stats_text).font(d::bold(13.)).color(badge_color));
+    });
+
+    if !vt.threat_label.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            d::note(ui, "Threat label:");
+            ui.label(RichText::new(&vt.threat_label).font(d::bold(13.)));
+        });
+    }
+    if !vt.categories.is_empty() || !vt.families.is_empty() {
+        let mut bits = Vec::new();
+        if !vt.categories.is_empty() {
+            bits.push(format!("Categories: {}", vt.categories.join(", ")));
+        }
+        if !vt.families.is_empty() {
+            bits.push(format!("Families: {}", vt.families.join(", ")));
+        }
+        d::note(ui, bits.join(" · "));
+    }
+    let mut meta = Vec::new();
+    if !vt.file_type.is_empty() {
+        meta.push(format!("Type: {}", vt.file_type));
+    }
+    if !vt.meaningful_name.is_empty() {
+        meta.push(format!("Known name: {}", vt.meaningful_name));
+    }
+    if vt.reputation != 0 {
+        meta.push(format!("Community score: {}", vt.reputation));
+    }
+    if vt.last_analysis_date > 0 {
+        meta.push(format!("Analyzed: {}", when(vt.last_analysis_date)));
+    }
+    if !meta.is_empty() {
+        d::note(ui, meta.join(" · "));
+    }
+
+    if !vt.detections.is_empty() {
+        ui.add_space(4.);
+        ui.label(
+            RichText::new(format!(
+                "Flagged by {} security engine{}",
+                vt.detections.len(),
+                if vt.detections.len() == 1 { "" } else { "s" }
+            ))
+            .font(d::bold(12.5)),
+        );
+        egui::Frame::NONE
+            .fill(palette.panel)
+            .stroke(egui::Stroke::new(1.0_f32, palette.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                d::stretch(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .max_height(max_engines_height)
+                    .show(ui, |ui| {
+                        for (i, hit) in vt.detections.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            let hit_color = if hit.category == "malicious" {
+                                palette.accent
+                            } else {
+                                warn_color
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&hit.engine).font(d::bold(12.5)));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&hit.result)
+                                                    .size(12.5)
+                                                    .color(hit_color),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} ({}): {}",
+                                            hit.engine, hit.category, hit.result
+                                        ));
+                                    },
+                                );
+                            });
+                        }
+                    });
+            });
+    }
+
+    if !digest.is_empty() && digest.len() == 64 {
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            let short_hash = format!("SHA-256: {}...{}", &digest[..12], &digest[digest.len() - 8..]);
+            ui.label(RichText::new(short_hash).size(11.5).color(palette.muted))
+                .on_hover_text(digest);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if d::subtle_button(ui, "Open on VirusTotal")
+                    .on_hover_text(format!("https://www.virustotal.com/gui/file/{digest}"))
+                    .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(format!(
+                        "https://www.virustotal.com/gui/file/{digest}"
+                    )));
+                }
+            });
+        });
+    }
+}
 impl App {
     pub fn new(root: PathBuf, config: Config, notice: String, minimize_once: bool) -> Self {
         let (tx, rx) = mpsc::channel();
+        let adblock = AdBlockState::new(
+            &root,
+            &config.adblock_custom_block,
+            &config.adblock_custom_allow,
+            config.adblock_adguard_upstream,
+        );
+        if config.adblock_mode == AdBlockMode::LocalBlocker {
+            let _ = adblock.start();
+        }
         let mut s = Self {
             minimize_once,
             selected: Default::default(),
@@ -221,6 +378,9 @@ impl App {
             findings: vec![],
             vault: vec![],
             net: network::NetSnapshot::default(),
+            adblock,
+            adblock_input: String::new(),
+            adblock_updating: Arc::new(AtomicBool::new(false)),
             startup_items: vec![],
             extensions: vec![],
             startup_loaded: false,
@@ -234,6 +394,8 @@ impl App {
             progress: None,
             bg_scan: None,
             vt_picker: None,
+            vt_popup: None,
+            detail_popup: None,
             scan_popup: None,
             cancel: Arc::new(AtomicBool::new(false)),
             confirm: None,
@@ -472,7 +634,7 @@ impl App {
                 let _ = tx.send(Message::Progress(r.clone(), p.into()));
                 ctx.request_repaint();
             });
-            let _ = tx.send(Message::Done(r));
+            let _ = tx.send(Message::VtScanned(r));
             ctx.request_repaint();
         });
     }
@@ -1026,6 +1188,16 @@ impl App {
             }
             if d::segment(
                 ui,
+                &format!(
+                    "Ad Blocker ({})",
+                    self.adblock.blocked_count.load(Ordering::Relaxed)
+                ),
+                self.protection_tab == ProtectionTab::AdBlocker,
+            ) {
+                self.protection_tab = ProtectionTab::AdBlocker;
+            }
+            if d::segment(
+                ui,
                 "Startup & Browser",
                 self.protection_tab == ProtectionTab::Startup,
             ) {
@@ -1037,6 +1209,7 @@ impl App {
         match self.protection_tab {
             ProtectionTab::Realtime => self.protection_realtime(ui),
             ProtectionTab::Network => self.protection_network(ui),
+            ProtectionTab::AdBlocker => self.protection_adblock(ui),
             ProtectionTab::Startup => self.protection_startup(ui),
         }
     }
@@ -1223,6 +1396,260 @@ impl App {
                 });
                 if !c.reason.is_empty() {
                     ui.colored_label(ui.visuals().warn_fg_color, &c.reason);
+                }
+            }
+        });
+    }
+    fn set_adblock_mode(&mut self, mode: AdBlockMode) {
+        match mode {
+            AdBlockMode::LocalBlocker => {
+                let local_ip = match self.adblock.start() {
+                    Ok(ip) => ip,
+                    Err(err) => {
+                        self.feedback(Err(err));
+                        return;
+                    }
+                };
+                match adblock::apply_windows_dns(AdBlockMode::LocalBlocker, &local_ip) {
+                    Ok(msg) => {
+                        self.config.adblock_mode = AdBlockMode::LocalBlocker;
+                        self.persist();
+                        self.feedback(Ok(msg));
+                    }
+                    Err(err) => {
+                        self.adblock.stop();
+                        self.feedback(Err(err));
+                    }
+                }
+            }
+            AdBlockMode::AdGuardDns => {
+                self.adblock.stop();
+                match adblock::apply_windows_dns(AdBlockMode::AdGuardDns, "") {
+                    Ok(msg) => {
+                        self.config.adblock_mode = AdBlockMode::AdGuardDns;
+                        self.persist();
+                        self.feedback(Ok(msg));
+                    }
+                    Err(err) => self.feedback(Err(err)),
+                }
+            }
+            AdBlockMode::Off => {
+                self.adblock.stop();
+                match adblock::apply_windows_dns(AdBlockMode::Off, "") {
+                    Ok(msg) => {
+                        self.config.adblock_mode = AdBlockMode::Off;
+                        self.persist();
+                        self.feedback(Ok(msg));
+                    }
+                    Err(err) => self.feedback(Err(err)),
+                }
+            }
+        }
+    }
+    fn protection_adblock(&mut self, ui: &mut egui::Ui) {
+        let mode = self.config.adblock_mode;
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            d::heading(ui, "System-wide ad and tracker blocking");
+            d::note(
+                ui,
+                "Choose between Serra's built-in local blocker (like a mini Pi-hole) or one-click AdGuard DNS for Windows.",
+            );
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                if d::segment(ui, "Off", mode == AdBlockMode::Off) && mode != AdBlockMode::Off {
+                    self.set_adblock_mode(AdBlockMode::Off);
+                }
+                if d::segment(ui, "AdGuard DNS", mode == AdBlockMode::AdGuardDns)
+                    && mode != AdBlockMode::AdGuardDns
+                {
+                    self.set_adblock_mode(AdBlockMode::AdGuardDns);
+                }
+                if d::segment(ui, "Local Blocker", mode == AdBlockMode::LocalBlocker)
+                    && mode != AdBlockMode::LocalBlocker
+                {
+                    self.set_adblock_mode(AdBlockMode::LocalBlocker);
+                }
+            });
+            ui.add_space(6.);
+            let mut up = self.config.adblock_adguard_upstream;
+            if ui
+                .checkbox(
+                    &mut up,
+                    "Use AdGuard DNS upstream when Local Blocker is active",
+                )
+                .changed()
+            {
+                self.config.adblock_adguard_upstream = up;
+                self.adblock
+                    .use_adguard_upstream
+                    .store(up, Ordering::Relaxed);
+                self.persist();
+            }
+            let blocked = self.adblock.blocked_count.load(Ordering::Relaxed);
+            let allowed = self.adblock.allowed_count.load(Ordering::Relaxed);
+            let rules = self.adblock.rule_count();
+            let status = match self.config.adblock_mode {
+                AdBlockMode::Off => "Automatic Windows DNS".to_string(),
+                AdBlockMode::AdGuardDns => {
+                    format!(
+                        "Active: AdGuard DNS ({} / {})",
+                        adblock::ADGUARD_PRIMARY,
+                        adblock::ADGUARD_SECONDARY
+                    )
+                }
+                AdBlockMode::LocalBlocker => self.adblock.status_text(),
+            };
+            d::note(
+                ui,
+                format!("{status} · {rules} blocked domains loaded · {blocked} blocked · {allowed} allowed"),
+            );
+            ui.add_space(4.);
+            let updating = self.adblock_updating.load(Ordering::Relaxed);
+            ui.horizontal(|ui| {
+                let label = if updating {
+                    "Updating blocklist..."
+                } else if adblock::blocklist_file(&self.root).exists() {
+                    "Update community blocklist"
+                } else {
+                    "Download full community blocklist"
+                };
+                if ui
+                    .add_enabled(!updating, egui::Button::new(label))
+                    .clicked()
+                {
+                    self.adblock_updating.store(true, Ordering::Relaxed);
+                    let root = self.root.clone();
+                    let tx = self.tx.clone();
+                    let flag = Arc::clone(&self.adblock_updating);
+                    let state = Arc::clone(&self.adblock);
+                    let cb = self.config.adblock_custom_block.clone();
+                    let ca = self.config.adblock_custom_allow.clone();
+                    thread::spawn(move || {
+                        let res = adblock::update_blocklist(&root).map(|count| {
+                            state.reload_rules(&root, &cb, &ca);
+                            format!("Updated community ad blocklist ({count} domains).")
+                        });
+                        flag.store(false, Ordering::Relaxed);
+                        let _ = tx.send(Message::Done(res));
+                    });
+                }
+            });
+        });
+        ui.add_space(6.);
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            d::heading(ui, "Custom block & allow list");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.adblock_input)
+                        .hint_text("example.com")
+                        .desired_width(240.),
+                );
+                if ui.button("Block").clicked() {
+                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
+                        if !self.config.adblock_custom_block.contains(&d_clean) {
+                            self.config.adblock_custom_block.push(d_clean);
+                        }
+                        self.adblock_input.clear();
+                        self.adblock.reload_rules(
+                            &self.root,
+                            &self.config.adblock_custom_block,
+                            &self.config.adblock_custom_allow,
+                        );
+                        self.persist();
+                    }
+                }
+                if ui.button("Allow").clicked() {
+                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
+                        if !self.config.adblock_custom_allow.contains(&d_clean) {
+                            self.config.adblock_custom_allow.push(d_clean);
+                        }
+                        self.adblock_input.clear();
+                        self.adblock.reload_rules(
+                            &self.root,
+                            &self.config.adblock_custom_block,
+                            &self.config.adblock_custom_allow,
+                        );
+                        self.persist();
+                    }
+                }
+            });
+            if !self.config.adblock_custom_block.is_empty()
+                || !self.config.adblock_custom_allow.is_empty()
+            {
+                let mut remove_block = None;
+                let mut remove_allow = None;
+                for (i, d_item) in self.config.adblock_custom_block.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Blocked: {d_item}"));
+                        if ui.small_button("Remove").clicked() {
+                            remove_block = Some(i);
+                        }
+                    });
+                }
+                for (i, d_item) in self.config.adblock_custom_allow.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Allowed: {d_item}"));
+                        if ui.small_button("Remove").clicked() {
+                            remove_allow = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_block {
+                    self.config.adblock_custom_block.remove(i);
+                    self.adblock.reload_rules(
+                        &self.root,
+                        &self.config.adblock_custom_block,
+                        &self.config.adblock_custom_allow,
+                    );
+                    self.persist();
+                }
+                if let Some(i) = remove_allow {
+                    self.config.adblock_custom_allow.remove(i);
+                    self.adblock.reload_rules(
+                        &self.root,
+                        &self.config.adblock_custom_block,
+                        &self.config.adblock_custom_allow,
+                    );
+                    self.persist();
+                }
+            }
+        });
+        ui.add_space(6.);
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            d::heading(ui, "Recently blocked");
+            let recent = self.adblock.recent_blocked();
+            if recent.is_empty() {
+                d::note(
+                    ui,
+                    "No domains blocked yet in this session. Turn on Local Blocker to log blocked ad and tracker requests.",
+                );
+            } else {
+                let mut allow_domain = None;
+                for ev in recent {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(&ev.domain);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Allow").clicked() {
+                                allow_domain = Some(ev.domain.clone());
+                            }
+                            d::note(ui, when(ev.at));
+                        });
+                    });
+                }
+                if let Some(dom) = allow_domain {
+                    if !self.config.adblock_custom_allow.contains(&dom) {
+                        self.config.adblock_custom_allow.push(dom);
+                        self.adblock.reload_rules(
+                            &self.root,
+                            &self.config.adblock_custom_block,
+                            &self.config.adblock_custom_allow,
+                        );
+                        self.persist();
+                    }
                 }
             }
         });
@@ -1908,6 +2335,13 @@ impl App {
                                             }
                                         });
                                     }
+                                    if (f.vt.is_some() || !f.detail.is_empty())
+                                        && d::subtle_button(ui, "Details")
+                                            .on_hover_text("View detailed threat results")
+                                            .clicked()
+                                        {
+                                            self.detail_popup = Some(f.clone());
+                                        }
                                 });
                             });
                             let shown_path =
@@ -2365,6 +2799,19 @@ impl eframe::App for App {
                     }
                     self.refresh();
                 }
+                Message::VtScanned(r) => {
+                    self.job = None;
+                    self.progress = None;
+                    match r {
+                        Ok(summary) => {
+                            self.failed = false;
+                            self.notice = summary.notice.clone();
+                            self.vt_popup = Some(summary);
+                        }
+                        Err(e) => self.feedback(Err(e)),
+                    }
+                    self.refresh();
+                }
                 Message::Done(r) => {
                     self.job = None;
                     self.progress = None;
@@ -2669,6 +3116,19 @@ impl eframe::App for App {
                                             egui::Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 if threat_count > 0 {
+                                                    if let Some(first_threat) = item.threats.first() {
+                                                        if (first_threat.vt.is_some()
+                                                            || !first_threat.detail.is_empty())
+                                                            && d::subtle_button(ui, "Details")
+                                                                .on_hover_text(
+                                                                    "View detailed threat results",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.detail_popup =
+                                                                    Some(first_threat.clone());
+                                                            }
+                                                    }
                                                     ui.label(
                                                         RichText::new(&status)
                                                             .font(d::bold(12.))
@@ -2747,6 +3207,309 @@ impl eframe::App for App {
                 if let Some(summary) = self.scan_popup.take() {
                     self.apply_findings_popup_action(ctx, action, summary.items);
                 }
+            }
+        }
+        if self.vt_popup.is_some() {
+            let mut close_vt = false;
+            let mut open_findings = false;
+            let mut quarantine_finding: Option<Finding> = None;
+            egui::Modal::new(egui::Id::new("vt_results_modal")).show(ctx, |ui| {
+                let palette = d::Palette::from_visuals(ui.visuals());
+                let summary = self.vt_popup.as_ref().unwrap();
+                let modal_w = (ctx.screen_rect().width() - 80.).clamp(460., 640.);
+                let scroll_h = (ctx.screen_rect().height() - 230.).clamp(180., 460.);
+                ui.set_min_width(modal_w);
+                ui.set_max_width(modal_w);
+
+                let heading_text = if summary.threats > 0 {
+                    format!(
+                        "VirusTotal results · {} threat{} found",
+                        summary.threats,
+                        if summary.threats == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "VirusTotal scan results".to_owned()
+                };
+                d::heading(ui, &heading_text);
+                let mut counts = Vec::new();
+                if summary.threats > 0 {
+                    counts.push(format!("{} threats", summary.threats));
+                }
+                if summary.clean > 0 {
+                    counts.push(format!("{} clean", summary.clean));
+                }
+                if summary.unknown > 0 {
+                    counts.push(format!("{} not in database", summary.unknown));
+                }
+                if summary.skipped > 0 {
+                    counts.push(format!("{} skipped", summary.skipped));
+                }
+                if summary.cancelled {
+                    counts.push("Cancelled".into());
+                }
+                d::note(ui, counts.join(" · "));
+                if summary.hit_rate_limit {
+                    ui.label(
+                        RichText::new(
+                            "VirusTotal allows 4 scans per minute. Wait 1 minute to scan more files.",
+                        )
+                        .size(12.5)
+                        .color(ui.visuals().warn_fg_color),
+                    );
+                }
+                ui.add_space(6.);
+                ui.separator();
+                ui.add_space(6.);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("vt_results_scroll")
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        d::stretch(ui);
+                        for (idx, item) in summary.items.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(8.);
+                            }
+                            let filename = item
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("File");
+                            let full_path = item.path.display().to_string();
+                            d::card(ui).show(ui, |ui| {
+                                d::stretch(ui);
+                                match &item.outcome {
+                                    context::VtFileOutcome::Flagged { report, finding }
+                                    | context::VtFileOutcome::Suspicious { report, finding } => {
+                                        let is_flagged = report.is_flagged();
+                                        let badge = if is_flagged {
+                                            format!("{}/{} flagged", report.malicious, report.total)
+                                        } else {
+                                            format!(
+                                                "{}/{} suspicious",
+                                                report.suspicious, report.total
+                                            )
+                                        };
+                                        let badge_color = if is_flagged {
+                                            palette.accent
+                                        } else {
+                                            ui.visuals().warn_fg_color
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(filename).font(d::bold(14.5)),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                                        if d::subtle_button(ui, "Quarantine")
+                                                            .clicked()
+                                                        {
+                                                            quarantine_finding =
+                                                                Some(finding.clone());
+                                                        }
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(badge)
+                                                            .font(d::bold(13.))
+                                                            .color(badge_color),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        let shown_path = fit_path_for_width(
+                                            ui,
+                                            &item.path,
+                                            ui.available_width(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(shown_path)
+                                                    .size(12.)
+                                                    .color(palette.muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&full_path);
+                                        ui.add_space(4.);
+                                        render_vt_details(
+                                            ui,
+                                            ctx,
+                                            report,
+                                            &item.digest,
+                                            ("vt_engines", idx),
+                                            200.,
+                                        );
+                                    }
+                                    context::VtFileOutcome::Clean { total } => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(filename).font(d::bold(13.5)),
+                                            )
+                                            .on_hover_text(&full_path);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if !item.digest.is_empty()
+                                                        && d::subtle_button(ui, "Report")
+                                                            .on_hover_text("Open on VirusTotal")
+                                                            .clicked()
+                                                    {
+                                                        ctx.open_url(egui::OpenUrl::new_tab(
+                                                            format!(
+                                                                "https://www.virustotal.com/gui/file/{}",
+                                                                item.digest
+                                                            ),
+                                                        ));
+                                                    }
+                                                    let clean_color = if ui.visuals().dark_mode {
+                                                        egui::Color32::from_rgb(92, 208, 134)
+                                                    } else {
+                                                        egui::Color32::from_rgb(26, 138, 72)
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Clean (0/{total} engines)"
+                                                        ))
+                                                        .font(d::bold(12.5))
+                                                        .color(clean_color),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                    context::VtFileOutcome::Unknown => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(filename).font(d::bold(13.5)),
+                                            )
+                                            .on_hover_text(&full_path);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    d::note(
+                                                        ui,
+                                                        "Not in VirusTotal database (not uploaded)",
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                    context::VtFileOutcome::Skipped(reason) => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(filename).font(d::bold(13.5)),
+                                            )
+                                            .on_hover_text(&full_path);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(reason)
+                                                            .size(12.5)
+                                                            .color(ui.visuals().warn_fg_color),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                ui.add_space(6.);
+                ui.separator();
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    if d::ghost_button(ui, "Close", false).clicked() {
+                        close_vt = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if summary.threats > 0 {
+                            if d::primary(ui, "View in Findings").clicked() {
+                                open_findings = true;
+                            }
+                        } else if d::primary(ui, "Done").clicked() {
+                            close_vt = true;
+                        }
+                    });
+                });
+            });
+            if let Some(f) = quarantine_finding {
+                self.confirm = Some(Confirm::Isolate(f));
+            } else if open_findings {
+                self.vt_popup = None;
+                self.page = Page::Findings;
+                self.findings_tab = FindingsTab::Review;
+            } else if close_vt {
+                self.vt_popup = None;
+            }
+        }
+        if self.detail_popup.is_some() {
+            let mut close_detail = false;
+            let mut quarantine_detail: Option<Finding> = None;
+            egui::Modal::new(egui::Id::new("threat_detail_modal")).show(ctx, |ui| {
+                let palette = d::Palette::from_visuals(ui.visuals());
+                let f = self.detail_popup.as_ref().unwrap();
+                let modal_w = (ctx.screen_rect().width() - 80.).clamp(440., 580.);
+                ui.set_min_width(modal_w);
+                ui.set_max_width(modal_w);
+
+                d::heading(ui, finding_title(&f.name));
+                let full_path = f.path.display().to_string();
+                let shown_path = fit_path_for_width(ui, &f.path, modal_w - 20.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(shown_path).size(12.5).color(palette.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&full_path);
+                d::note(
+                    ui,
+                    format!(
+                        "{} · {}{}",
+                        f.origin,
+                        when(f.at),
+                        if f.confirmed { " · Confirmed" } else { "" }
+                    ),
+                );
+                ui.add_space(6.);
+                ui.separator();
+                ui.add_space(6.);
+
+                if let Some(vt) = &f.vt {
+                    render_vt_details(ui, ctx, vt, &f.digest, "finding_vt_engines", 240.);
+                } else if !f.detail.is_empty() {
+                    ui.label(RichText::new(&f.detail).size(13.));
+                }
+
+                ui.add_space(8.);
+                ui.separator();
+                ui.add_space(4.);
+                let is_dir = is_directory_finding(f);
+                ui.horizontal(|ui| {
+                    if d::ghost_button(ui, "Close", false).clicked() {
+                        close_detail = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if !is_dir {
+                            ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                if d::primary(ui, "Quarantine").clicked() {
+                                    quarantine_detail = Some(f.clone());
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+            if let Some(f) = quarantine_detail {
+                self.detail_popup = None;
+                self.confirm = Some(Confirm::Isolate(f));
+            } else if close_detail {
+                self.detail_popup = None;
             }
         }
         if self.vt_picker.is_some() {
@@ -2926,6 +3689,20 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.adblock.stop();
+        if self.config.adblock_mode == AdBlockMode::LocalBlocker {
+            let fallback = if self.config.adblock_adguard_upstream {
+                AdBlockMode::AdGuardDns
+            } else {
+                AdBlockMode::Off
+            };
+            let _ = adblock::apply_windows_dns(fallback, "");
         }
     }
 }

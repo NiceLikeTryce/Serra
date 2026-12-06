@@ -62,6 +62,14 @@ pub struct Config {
     pub update_hour: u32,
     #[serde(default)]
     pub update_minute: u32,
+    #[serde(default)]
+    pub adblock_mode: crate::adblock::AdBlockMode,
+    #[serde(default = "default_downloads")]
+    pub adblock_adguard_upstream: bool,
+    #[serde(default)]
+    pub adblock_custom_block: Vec<String>,
+    #[serde(default)]
+    pub adblock_custom_allow: Vec<String>,
     pub auto: bool,
     pub realtime: bool,
     pub folders: Vec<PathBuf>,
@@ -139,6 +147,10 @@ impl Config {
             update_hours: 1,
             update_hour: 9,
             update_minute: 0,
+            adblock_mode: crate::adblock::AdBlockMode::Off,
+            adblock_adguard_upstream: true,
+            adblock_custom_block: Vec::new(),
+            adblock_custom_allow: Vec::new(),
             auto: true,
             realtime: true,
             folders: crate::platform::ingress(),
@@ -194,6 +206,287 @@ pub struct Report {
     pub total: u64,
     pub cancelled: bool,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VtEngineHit {
+    pub engine: String,
+    pub category: String,
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VtReport {
+    pub malicious: u64,
+    pub suspicious: u64,
+    pub undetected: u64,
+    pub harmless: u64,
+    pub total: u64,
+    pub threat_label: String,
+    pub categories: Vec<String>,
+    pub families: Vec<String>,
+    pub file_type: String,
+    pub meaningful_name: String,
+    pub reputation: i64,
+    pub last_analysis_date: u64,
+    pub detections: Vec<VtEngineHit>,
+}
+
+fn vt_engine_priority(engine: &str) -> usize {
+    const TOP: &[&str] = &[
+        "Microsoft",
+        "Malwarebytes",
+        "BitDefender",
+        "Kaspersky",
+        "ESET-NOD32",
+        "Sophos",
+        "CrowdStrike",
+        "SentinelOne",
+        "Avast",
+        "AVG",
+        "Symantec",
+        "McAfee",
+        "TrendMicro",
+        "F-Secure",
+        "Fortinet",
+        "Google",
+        "ClamAV",
+    ];
+    TOP.iter()
+        .position(|name| name.eq_ignore_ascii_case(engine))
+        .unwrap_or(TOP.len())
+}
+
+impl VtReport {
+    pub fn parse_json(v: &serde_json::Value) -> Option<Self> {
+        let attrs = v.get("data")?.get("attributes")?;
+        let stats = attrs.get("last_analysis_stats")?;
+        let malicious = stats["malicious"].as_u64().unwrap_or(0);
+        let suspicious = stats["suspicious"].as_u64().unwrap_or(0);
+        let undetected = stats["undetected"].as_u64().unwrap_or(0);
+        let harmless = stats["harmless"].as_u64().unwrap_or(0);
+        let total = malicious + suspicious + undetected + harmless;
+
+        let ptc = attrs.get("popular_threat_classification");
+        let threat_label = ptc
+            .and_then(|c| c.get("suggested_threat_label"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let categories = ptc
+            .and_then(|c| c.get("popular_threat_category"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("value").and_then(|s| s.as_str()))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let families = ptc
+            .and_then(|c| c.get("popular_threat_name"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("value").and_then(|s| s.as_str()))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let file_type = attrs
+            .get("type_description")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let meaningful_name = attrs
+            .get("meaningful_name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let reputation = attrs
+            .get("reputation")
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0);
+        let last_analysis_date = attrs
+            .get("last_analysis_date")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+
+        let mut detections = Vec::new();
+        if let Some(results) = attrs
+            .get("last_analysis_results")
+            .and_then(|r| r.as_object())
+        {
+            for (engine_key, info) in results {
+                let category = info
+                    .get("category")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if category != "malicious" && category != "suspicious" {
+                    continue;
+                }
+                let engine = info
+                    .get("engine_name")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(engine_key)
+                    .trim()
+                    .to_owned();
+                let result = info
+                    .get("result")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                detections.push(VtEngineHit {
+                    engine,
+                    category: category.to_owned(),
+                    result: if result.is_empty() {
+                        category.to_owned()
+                    } else {
+                        result
+                    },
+                });
+            }
+        }
+        detections.sort_by(|a, b| {
+            let a_mal = a.category != "malicious";
+            let b_mal = b.category != "malicious";
+            a_mal
+                .cmp(&b_mal)
+                .then_with(|| vt_engine_priority(&a.engine).cmp(&vt_engine_priority(&b.engine)))
+                .then_with(|| a.engine.to_lowercase().cmp(&b.engine.to_lowercase()))
+        });
+
+        Some(Self {
+            malicious,
+            suspicious,
+            undetected,
+            harmless,
+            total,
+            threat_label,
+            categories,
+            families,
+            file_type,
+            meaningful_name,
+            reputation,
+            last_analysis_date,
+            detections,
+        })
+    }
+
+    pub fn is_flagged(&self) -> bool {
+        self.malicious >= 1
+    }
+
+    pub fn is_suspicious(&self) -> bool {
+        self.malicious == 0 && self.suspicious >= 2
+    }
+
+    pub fn is_threat(&self) -> bool {
+        self.is_flagged() || self.is_suspicious()
+    }
+
+    pub fn headline(&self) -> String {
+        let base = if self.is_flagged() {
+            format!("VirusTotal: {}/{} engines flagged", self.malicious, self.total)
+        } else {
+            format!(
+                "VirusTotal: {}/{} engines suspicious",
+                self.suspicious, self.total
+            )
+        };
+        if self.threat_label.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", self.threat_label)
+        }
+    }
+
+    pub fn short_detail(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.threat_label.is_empty() {
+            parts.push(format!("Threat: {}", self.threat_label));
+        }
+        if !self.categories.is_empty() {
+            parts.push(format!("Type: {}", self.categories.join(", ")));
+        }
+        if !self.detections.is_empty() {
+            let preview: Vec<String> = self
+                .detections
+                .iter()
+                .take(3)
+                .map(|d| format!("{}: {}", d.engine, d.result))
+                .collect();
+            let extra = self.detections.len().saturating_sub(3);
+            if extra > 0 {
+                parts.push(format!("{} (+{extra} more)", preview.join(" · ")));
+            } else {
+                parts.push(preview.join(" · "));
+            }
+        }
+        if parts.is_empty() {
+            format!(
+                "{} malicious, {} suspicious out of {} engines",
+                self.malicious, self.suspicious, self.total
+            )
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub fn plain_report(&self, digest: &str) -> String {
+        let mut lines = Vec::new();
+        if !self.threat_label.is_empty() {
+            lines.push(format!("   Threat label: {}", self.threat_label));
+        }
+        if !self.categories.is_empty() {
+            lines.push(format!("   Categories: {}", self.categories.join(", ")));
+        }
+        if !self.families.is_empty() {
+            lines.push(format!("   Families: {}", self.families.join(", ")));
+        }
+        let mut meta = Vec::new();
+        if !self.file_type.is_empty() {
+            meta.push(format!("File type: {}", self.file_type));
+        }
+        if !self.meaningful_name.is_empty() {
+            meta.push(format!("Seen as: {}", self.meaningful_name));
+        }
+        if self.reputation != 0 {
+            meta.push(format!("Reputation: {}", self.reputation));
+        }
+        if !meta.is_empty() {
+            lines.push(format!("   {}", meta.join(" | ")));
+        }
+        if !self.detections.is_empty() {
+            lines.push("   Detections:".into());
+            for hit in self.detections.iter().take(8) {
+                lines.push(format!("     - {}: {}", hit.engine, hit.result));
+            }
+            if self.detections.len() > 8 {
+                lines.push(format!(
+                    "     ... and {} more engine(s)",
+                    self.detections.len() - 8
+                ));
+            }
+        }
+        if !digest.is_empty() {
+            lines.push(format!(
+                "   Report: https://www.virustotal.com/gui/file/{digest}"
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub path: PathBuf,
@@ -203,6 +496,8 @@ pub struct Finding {
     pub at: u64,
     pub origin: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt: Option<VtReport>,
 }
 impl Finding {
     pub fn id(&self) -> String {
@@ -360,5 +655,61 @@ mod tests {
             &allow,
             Path::new(r"G:\G Cortana\Projects\Serra2\src")
         ));
+    }
+
+    #[test]
+    fn parses_detailed_virustotal_threat_report_and_legacy_findings() {
+        let json = serde_json::json!({
+            "data": {
+                "attributes": {
+                    "type_description": "Win32 EXE",
+                    "meaningful_name": "setup.exe",
+                    "reputation": -42,
+                    "last_analysis_date": 1730000000u64,
+                    "last_analysis_stats": {
+                        "malicious": 3,
+                        "suspicious": 1,
+                        "undetected": 66,
+                        "harmless": 2
+                    },
+                    "popular_threat_classification": {
+                        "suggested_threat_label": "trojan.redline/stealer",
+                        "popular_threat_category": [
+                            {"value": "trojan", "count": 20},
+                            {"value": "stealer", "count": 9}
+                        ],
+                        "popular_threat_name": [
+                            {"value": "redline", "count": 12}
+                        ]
+                    },
+                    "last_analysis_results": {
+                        "ZetaAV": {"engine_name": "ZetaAV", "category": "malicious", "result": "Malware.Generic"},
+                        "SuspiciousAV": {"engine_name": "SuspiciousAV", "category": "suspicious", "result": "Suspicious.Heuristic"},
+                        "Microsoft": {"engine_name": "Microsoft", "category": "malicious", "result": "Trojan:Win32/Wacatac.B!ml"},
+                        "BitDefender": {"engine_name": "BitDefender", "category": "malicious", "result": "Trojan.GenericKD.123"},
+                        "CleanAV": {"engine_name": "CleanAV", "category": "undetected", "result": null}
+                    }
+                }
+            }
+        });
+        let report = VtReport::parse_json(&json).unwrap();
+        assert!(report.is_flagged());
+        assert_eq!(report.total, 72);
+        assert_eq!(report.threat_label, "trojan.redline/stealer");
+        assert_eq!(report.categories, vec!["trojan", "stealer"]);
+        assert_eq!(report.families, vec!["redline"]);
+        assert_eq!(report.detections.len(), 4);
+        assert_eq!(report.detections[0].engine, "Microsoft");
+        assert_eq!(report.detections[1].engine, "BitDefender");
+        assert_eq!(report.detections[2].engine, "ZetaAV");
+        assert_eq!(report.detections[3].engine, "SuspiciousAV");
+        assert!(report.headline().contains("3/72 engines flagged"));
+        assert!(report.headline().contains("trojan.redline/stealer"));
+        assert!(report.short_detail().contains("Microsoft: Trojan:Win32/Wacatac.B!ml"));
+        assert!(report.plain_report("abc").contains("https://www.virustotal.com/gui/file/abc"));
+
+        let legacy = r#"{"path":"C:\\test.exe","digest":"abc","name":"Test","confirmed":true,"at":1,"origin":"Quick scan","detail":""}"#;
+        let parsed: Finding = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.vt.is_none());
     }
 }

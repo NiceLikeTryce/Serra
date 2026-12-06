@@ -1,6 +1,6 @@
 use crate::{
     engine, platform,
-    store::{self, Config, Finding, Report},
+    store::{self, Config, Finding, Report, VtReport},
 };
 use anyhow::Result;
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -292,9 +292,37 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+#[derive(Clone)]
+pub enum VtFileOutcome {
+    Flagged { report: VtReport, finding: Finding },
+    Suspicious { report: VtReport, finding: Finding },
+    Clean { total: u64 },
+    Unknown,
+    Skipped(String),
+}
+
+#[derive(Clone)]
+pub struct VtScanItem {
+    pub path: PathBuf,
+    pub digest: String,
+    pub outcome: VtFileOutcome,
+}
+
+#[derive(Clone)]
+pub struct VtScanSummary {
+    pub items: Vec<VtScanItem>,
+    pub threats: u64,
+    pub clean: u64,
+    pub unknown: u64,
+    pub skipped: u64,
+    pub cancelled: bool,
+    pub hit_rate_limit: bool,
+    pub notice: String,
+}
+
 enum VtResult {
-    Flagged { malicious: u64, total: u64 },
-    Suspicious { suspicious: u64, total: u64 },
+    Flagged(VtReport),
+    Suspicious(VtReport),
     Clean { total: u64 },
     Unknown,
     RateLimited,
@@ -341,18 +369,17 @@ fn query_vt_once(api_key: &str, digest: &str) -> VtResult {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
                 return VtResult::Error("Unexpected VirusTotal response.".into());
             };
-            let stats = &v["data"]["attributes"]["last_analysis_stats"];
-            let malicious = stats["malicious"].as_u64().unwrap_or(0);
-            let suspicious = stats["suspicious"].as_u64().unwrap_or(0);
-            let undetected = stats["undetected"].as_u64().unwrap_or(0);
-            let harmless = stats["harmless"].as_u64().unwrap_or(0);
-            let total = malicious + suspicious + undetected + harmless;
-            if malicious >= 1 {
-                VtResult::Flagged { malicious, total }
-            } else if suspicious >= 2 {
-                VtResult::Suspicious { suspicious, total }
+            let Some(report) = VtReport::parse_json(&v) else {
+                return VtResult::Error("Unexpected VirusTotal response.".into());
+            };
+            if report.is_flagged() {
+                VtResult::Flagged(report)
+            } else if report.is_suspicious() {
+                VtResult::Suspicious(report)
             } else {
-                VtResult::Clean { total }
+                VtResult::Clean {
+                    total: report.total,
+                }
             }
         }
         other => VtResult::Error(format!("VirusTotal returned status {other}.")),
@@ -364,7 +391,7 @@ pub fn run_virustotal_selected(
     files: &[PathBuf],
     cancel: &AtomicBool,
     mut progress: impl FnMut(&Report, &Path),
-) -> Result<String> {
+) -> Result<VtScanSummary> {
     let cfg = Config::load(root).unwrap_or_else(|_| Config::initial());
     let key = cfg.virustotal_key.trim().to_owned();
     anyhow::ensure!(
@@ -378,6 +405,9 @@ pub fn run_virustotal_selected(
         ..Default::default()
     };
     let mut lines = Vec::new();
+    let mut items = Vec::new();
+    let mut clean = 0u64;
+    let mut unknown = 0u64;
     let mut hit_429 = false;
 
     for file in files {
@@ -393,67 +423,129 @@ pub fn run_virustotal_selected(
         if !take_vt_token(root) {
             hit_429 = true;
             report.skipped += 1;
-            lines.push(format!("{name}: Skipped (4-per-minute limit reached)"));
+            let msg = "Skipped (4-per-minute limit reached)".to_owned();
+            lines.push(format!("{name}: {msg}"));
+            items.push(VtScanItem {
+                path: file.clone(),
+                digest: String::new(),
+                outcome: VtFileOutcome::Skipped(msg),
+            });
             break;
         }
         let digest = match sha256_file(file) {
             Ok(d) => d,
             Err(_) => {
                 report.skipped += 1;
-                lines.push(format!("{name}: Could not read file"));
+                let msg = "Could not read file".to_owned();
+                lines.push(format!("{name}: {msg}"));
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest: String::new(),
+                    outcome: VtFileOutcome::Skipped(msg),
+                });
                 continue;
             }
         };
         match query_vt_once(&key, &digest) {
-            VtResult::Flagged { malicious, total } => {
+            VtResult::Flagged(vt) => {
                 report.scanned += 1;
                 report.detected += 1;
-                lines.push(format!("{name}: THREAT ({malicious}/{total} engines)"));
-                let finding = Finding {
-                    path: file.clone(),
-                    digest,
-                    name: format!("VirusTotal: {malicious}/{total} engines flagged"),
-                    confirmed: malicious >= 3,
-                    at: store::now(),
-                    origin: "VirusTotal scan".into(),
-                    detail: String::new(),
+                let label_suffix = if vt.threat_label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", vt.threat_label)
                 };
-                let _ = finding.save(root);
-            }
-            VtResult::Suspicious { suspicious, total } => {
-                report.scanned += 1;
-                report.detected += 1;
                 lines.push(format!(
-                    "{name}: Suspicious ({suspicious}/{total} engines)"
+                    "{name}: THREAT ({}/{} engines){label_suffix}",
+                    vt.malicious, vt.total
                 ));
                 let finding = Finding {
                     path: file.clone(),
+                    digest: digest.clone(),
+                    name: vt.headline(),
+                    confirmed: vt.malicious >= 3,
+                    at: store::now(),
+                    origin: "VirusTotal scan".into(),
+                    detail: vt.short_detail(),
+                    vt: Some(vt.clone()),
+                };
+                let _ = finding.save(root);
+                items.push(VtScanItem {
+                    path: file.clone(),
                     digest,
-                    name: format!("VirusTotal: {suspicious}/{total} engines suspicious"),
+                    outcome: VtFileOutcome::Flagged {
+                        report: vt,
+                        finding,
+                    },
+                });
+            }
+            VtResult::Suspicious(vt) => {
+                report.scanned += 1;
+                report.detected += 1;
+                lines.push(format!(
+                    "{name}: Suspicious ({}/{} engines)",
+                    vt.suspicious, vt.total
+                ));
+                let finding = Finding {
+                    path: file.clone(),
+                    digest: digest.clone(),
+                    name: vt.headline(),
                     confirmed: false,
                     at: store::now(),
                     origin: "VirusTotal scan".into(),
-                    detail: String::new(),
+                    detail: vt.short_detail(),
+                    vt: Some(vt.clone()),
                 };
                 let _ = finding.save(root);
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest,
+                    outcome: VtFileOutcome::Suspicious {
+                        report: vt,
+                        finding,
+                    },
+                });
             }
             VtResult::Clean { total } => {
                 report.scanned += 1;
+                clean += 1;
                 lines.push(format!("{name}: Clean (0/{total} engines)"));
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest,
+                    outcome: VtFileOutcome::Clean { total },
+                });
             }
             VtResult::Unknown => {
                 report.scanned += 1;
+                unknown += 1;
                 lines.push(format!("{name}: Not in VirusTotal database"));
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest,
+                    outcome: VtFileOutcome::Unknown,
+                });
             }
             VtResult::RateLimited => {
                 hit_429 = true;
                 report.skipped += 1;
-                lines.push(format!("{name}: Rate limit reached — wait 1 minute"));
+                let msg = "Rate limit reached, wait 1 minute".to_owned();
+                lines.push(format!("{name}: {msg}"));
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest,
+                    outcome: VtFileOutcome::Skipped(msg),
+                });
                 break;
             }
             VtResult::Error(err) => {
                 report.skipped += 1;
                 lines.push(format!("{name}: {err}"));
+                items.push(VtScanItem {
+                    path: file.clone(),
+                    digest,
+                    outcome: VtFileOutcome::Skipped(err),
+                });
             }
         }
         progress(&report, file);
@@ -470,7 +562,7 @@ pub fn run_virustotal_selected(
         )),
         &report,
     );
-    let mut summary = format!(
+    let mut notice = format!(
         "VirusTotal scan {}: {}",
         if report.cancelled {
             "cancelled"
@@ -480,9 +572,18 @@ pub fn run_virustotal_selected(
         lines.join(" · ")
     );
     if hit_429 {
-        summary.push_str(" — VirusTotal allows 4 scans per minute; wait 1 minute for more.");
+        notice.push_str(" (VirusTotal allows 4 scans per minute; wait 1 minute for more.)");
     }
-    Ok(summary)
+    Ok(VtScanSummary {
+        items,
+        threats: report.detected,
+        clean,
+        unknown,
+        skipped: report.skipped,
+        cancelled: report.cancelled,
+        hit_rate_limit: hit_429,
+        notice,
+    })
 }
 
 pub fn run_virustotal(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
@@ -553,35 +654,41 @@ pub fn run_virustotal(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
         save_vt_timestamps(root, &timestamps);
 
         match query_vt_once(&key, &digest) {
-            VtResult::Flagged { malicious, total } => {
+            VtResult::Flagged(vt) => {
                 any_threat = true;
+                let details = vt.plain_report(&digest);
                 lines.push(format!(
-                    "• {name}: THREAT — {malicious}/{total} antivirus engines flagged it"
+                    "• {name}: THREAT ({}/{} antivirus engines flagged it)\n{details}",
+                    vt.malicious, vt.total
                 ));
                 let finding = Finding {
                     path: file.clone(),
                     digest,
-                    name: format!("VirusTotal: {malicious}/{total} engines flagged"),
-                    confirmed: malicious >= 3,
+                    name: vt.headline(),
+                    confirmed: vt.malicious >= 3,
                     at: store::now(),
                     origin: "VirusTotal right-click scan".into(),
-                    detail: String::new(),
+                    detail: vt.short_detail(),
+                    vt: Some(vt),
                 };
                 let _ = finding.save(root);
             }
-            VtResult::Suspicious { suspicious, total } => {
+            VtResult::Suspicious(vt) => {
                 any_threat = true;
+                let details = vt.plain_report(&digest);
                 lines.push(format!(
-                    "• {name}: Suspicious — {suspicious}/{total} engines marked suspicious"
+                    "• {name}: Suspicious ({}/{} engines marked suspicious)\n{details}",
+                    vt.suspicious, vt.total
                 ));
                 let finding = Finding {
                     path: file.clone(),
                     digest,
-                    name: format!("VirusTotal: {suspicious}/{total} engines suspicious"),
+                    name: vt.headline(),
                     confirmed: false,
                     at: store::now(),
                     origin: "VirusTotal right-click scan".into(),
-                    detail: String::new(),
+                    detail: vt.short_detail(),
+                    vt: Some(vt),
                 };
                 let _ = finding.save(root);
             }
@@ -630,6 +737,7 @@ pub fn run_virustotal(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::permissions_set_readonly_false)]
 fn force_delete_path(path: &Path) -> Result<bool> {
     if path.is_file() {
         if let Ok(meta) = fs::metadata(path) {

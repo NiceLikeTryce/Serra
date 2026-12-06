@@ -503,6 +503,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                                 burst_paths.len(),
                                 sample.display()
                             ),
+                            vt: None,
                         };
                         let _ = finding.save(root);
                         crate::tray::alert(false);
