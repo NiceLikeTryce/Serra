@@ -1273,8 +1273,8 @@ impl App {
                 RichText::new(format!("Watched folders ({})", self.config.folders.len()))
                     .font(d::bold(15.)),
             )
-            .id_salt("watched_folders_section")
-            .default_open(!self.config.folders.is_empty())
+            .id_salt("watched_folders_v2")
+            .default_open(false)
             .show(ui, |ui| {
                 let mut remove = None;
                 for (i, p) in self.config.folders.iter().enumerate() {
@@ -1310,8 +1310,8 @@ impl App {
                 ))
                 .font(d::bold(15.)),
             )
-            .id_salt("allowlist_section")
-            .default_open(!self.config.allowlist.is_empty())
+            .id_salt("allowlist_section_v2")
+            .default_open(false)
             .show(ui, |ui| {
                 d::note(ui, "Skipped by all scans and live protection.");
                 let mut remove_allow = None;
@@ -1738,78 +1738,92 @@ impl App {
         }
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
-            ui.horizontal(|ui| {
-                self.card_header(ui, Icon::Startup, "Startup programs");
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.startup_items = startup::list_startup_items();
-                        self.extensions = startup::list_browser_extensions();
-                    }
-                });
-            });
-            if self.startup_items.is_empty() {
-                d::note(ui, "No user startup programs found.");
-            }
-            let items = self.startup_items.clone();
-            let mut changed = false;
-            for item in items {
-                ui.separator();
+            let count = self.startup_items.len();
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Startup programs ({count})")).font(d::bold(15.)),
+            )
+            .id_salt("startup_programs_section")
+            .default_open(false)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&item.name).font(d::bold(14.)));
-                    d::note(ui, &item.source);
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if !item.name.eq_ignore_ascii_case("SerraMonitor")
-                            && ui.small_button("Disable").clicked()
-                        {
-                            let res = startup::disable_startup_item(&item);
-                            if res.is_ok() {
-                                changed = true;
-                            }
-                            self.feedback(res);
+                        if ui.button("Refresh").clicked() {
+                            self.startup_items = startup::list_startup_items();
+                            self.extensions = startup::list_browser_extensions();
                         }
                     });
                 });
-                ui.add(egui::Label::new(&item.command).truncate())
-                    .on_hover_text(&item.command);
-            }
-            if changed {
-                self.startup_items = startup::list_startup_items();
-            }
+                if self.startup_items.is_empty() {
+                    d::note(ui, "No user startup programs found.");
+                }
+                let items = self.startup_items.clone();
+                let mut changed = false;
+                for item in items {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&item.name).font(d::bold(14.)));
+                        d::note(ui, &item.source);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if !item.name.eq_ignore_ascii_case("SerraMonitor")
+                                && ui.small_button("Disable").clicked()
+                            {
+                                let res = startup::disable_startup_item(&item);
+                                if res.is_ok() {
+                                    changed = true;
+                                }
+                                self.feedback(res);
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(&item.command).truncate())
+                        .on_hover_text(&item.command);
+                }
+                if changed {
+                    self.startup_items = startup::list_startup_items();
+                }
+            });
         });
         ui.add_space(6.);
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
-            d::heading(ui, "Browser extensions");
-            if self.extensions.is_empty() {
-                d::note(ui, "No Chrome, Edge, or Brave extensions found.");
-            }
-            let exts = self.extensions.clone();
-            let mut removed = false;
-            for ext in exts {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&ext.name).font(d::bold(14.)));
-                    d::note(ui, format!("{} · v{}", ext.browser, ext.version));
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Remove").clicked() {
-                            let res = startup::remove_extension(&ext);
-                            if res.is_ok() {
-                                removed = true;
-                            }
-                            self.feedback(res);
-                        }
-                    });
-                });
-                if !ext.risky_permissions.is_empty() {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("High access: {}", ext.risky_permissions.join(", ")),
-                    );
+            let ext_count = self.extensions.len();
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Browser extensions ({ext_count})")).font(d::bold(15.)),
+            )
+            .id_salt("browser_extensions_section")
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.extensions.is_empty() {
+                    d::note(ui, "No Chrome, Edge, or Brave extensions found.");
                 }
-            }
-            if removed {
-                self.extensions = startup::list_browser_extensions();
-            }
+                let exts = self.extensions.clone();
+                let mut removed = false;
+                for ext in exts {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&ext.name).font(d::bold(14.)));
+                        d::note(ui, format!("{} · v{}", ext.browser, ext.version));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                let res = startup::remove_extension(&ext);
+                                if res.is_ok() {
+                                    removed = true;
+                                }
+                                self.feedback(res);
+                            }
+                        });
+                    });
+                    if !ext.risky_permissions.is_empty() {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("High access: {}", ext.risky_permissions.join(", ")),
+                        );
+                    }
+                }
+                if removed {
+                    self.extensions = startup::list_browser_extensions();
+                }
+            });
         });
     }
     fn remove_finding(&mut self, finding: &Finding) {
