@@ -1536,7 +1536,7 @@ impl App {
                 BlocklistButtonState::Checking => "Checking for blocklist updates...",
                 BlocklistButtonState::UpdateAvailable => "Update blocklist",
                 BlocklistButtonState::Updating => "Updating blocklist...",
-                BlocklistButtonState::NoUpdates => "No updates found",
+                BlocklistButtonState::NoUpdates => "Check for updates again",
             };
             ui.horizontal(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
@@ -1561,6 +1561,9 @@ impl App {
                             let _ = tx.send(Message::BlocklistChecked(res));
                         });
                     }
+                }
+                if self.adblock_btn == BlocklistButtonState::NoUpdates {
+                    d::note(ui, "No updates found");
                 }
             });
         });
