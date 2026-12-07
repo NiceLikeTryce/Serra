@@ -437,6 +437,58 @@ fn forward_dns(packet: &[u8], upstream: &str) -> Option<Vec<u8>> {
     Some(out[..n].to_vec())
 }
 
+fn blocklist_meta_file(root: &Path) -> PathBuf {
+    root.join("adblock_hosts.meta")
+}
+
+fn fetch_remote_signature() -> Result<(String, Option<u64>)> {
+    let out = platform::system("curl.exe")?
+        .args(["-fsSLI", "--max-time", "15", BLOCKLIST_URL])
+        .output()
+        .context("Failed to check for ad blocklist updates")?;
+    ensure!(
+        out.status.success(),
+        "Could not check for blocklist updates. Check your internet connection."
+    );
+    let headers = String::from_utf8_lossy(&out.stdout);
+    let mut etag = String::new();
+    let mut last_mod = String::new();
+    let mut len: Option<u64> = None;
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            match key.as_str() {
+                "etag" => etag = val,
+                "last-modified" => last_mod = val,
+                "content-length" => len = val.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let sig = format!("etag={etag}\nlast-modified={last_mod}\ncontent-length={}", len.unwrap_or(0));
+    Ok((sig, len))
+}
+
+pub fn check_blocklist_updates(root: &Path) -> Result<bool> {
+    let target = blocklist_file(root);
+    if !target.exists() {
+        return Ok(true);
+    }
+    let (remote_sig, remote_len) = fetch_remote_signature()?;
+    let meta_path = blocklist_meta_file(root);
+    if let Ok(saved_sig) = fs::read_to_string(&meta_path) {
+        return Ok(saved_sig.trim() != remote_sig.trim());
+    }
+    if let (Some(rlen), Ok(meta)) = (remote_len, fs::metadata(&target)) {
+        if rlen > 0 && meta.len() == rlen {
+            let _ = fs::write(&meta_path, &remote_sig);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn update_blocklist(root: &Path) -> Result<usize> {
     let target = root.join("adblock_hosts.txt");
     let tmp = root.join("adblock_hosts.tmp");
@@ -458,6 +510,9 @@ pub fn update_blocklist(root: &Path) -> Result<usize> {
         "Downloaded blocklist looked incomplete."
     );
     fs::rename(&tmp, &target)?;
+    if let Ok((sig, _)) = fetch_remote_signature() {
+        let _ = fs::write(blocklist_meta_file(root), sig);
+    }
     Ok(parsed.len())
 }
 

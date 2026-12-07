@@ -58,7 +58,17 @@ enum Message {
     Scanned(Result<Report>),
     FindingsScanned(Result<FindingsScanSummary>),
     VtScanned(Result<context::VtScanSummary>),
+    BlocklistChecked(Result<bool>),
+    BlocklistUpdated(Result<String>),
     Done(Result<String>),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlocklistButtonState {
+    Idle,
+    Checking,
+    UpdateAvailable,
+    Updating,
+    NoUpdates,
 }
 #[derive(Clone)]
 enum ScannedSource {
@@ -120,7 +130,7 @@ pub struct App {
     net: network::NetSnapshot,
     adblock: Arc<AdBlockState>,
     adblock_input: String,
-    adblock_updating: Arc<AtomicBool>,
+    adblock_btn: BlocklistButtonState,
     startup_items: Vec<startup::StartupItem>,
     extensions: Vec<startup::BrowserExtension>,
     startup_loaded: bool,
@@ -357,8 +367,20 @@ impl App {
             &config.adblock_custom_allow,
             config.adblock_adguard_upstream,
         );
-        if config.adblock_mode == AdBlockMode::LocalBlocker {
-            let _ = adblock.start();
+        match config.adblock_mode {
+            AdBlockMode::LocalBlocker => {
+                if let Ok(ip) = adblock.start() {
+                    thread::spawn(move || {
+                        let _ = adblock::apply_windows_dns(AdBlockMode::LocalBlocker, &ip);
+                    });
+                }
+            }
+            AdBlockMode::AdGuardDns => {
+                thread::spawn(|| {
+                    let _ = adblock::apply_windows_dns(AdBlockMode::AdGuardDns, "");
+                });
+            }
+            AdBlockMode::Off => {}
         }
         let mut s = Self {
             minimize_once,
@@ -380,7 +402,7 @@ impl App {
             net: network::NetSnapshot::default(),
             adblock,
             adblock_input: String::new(),
-            adblock_updating: Arc::new(AtomicBool::new(false)),
+            adblock_btn: BlocklistButtonState::Idle,
             startup_items: vec![],
             extensions: vec![],
             startup_loaded: false,
@@ -1505,34 +1527,40 @@ impl App {
                 format!("{status} · {rules} blocked domains loaded · {blocked} blocked · {allowed} allowed"),
             );
             ui.add_space(4.);
-            let updating = self.adblock_updating.load(Ordering::Relaxed);
+            let busy = matches!(
+                self.adblock_btn,
+                BlocklistButtonState::Checking | BlocklistButtonState::Updating
+            );
+            let label = match self.adblock_btn {
+                BlocklistButtonState::Idle => "Check for blocklist updates",
+                BlocklistButtonState::Checking => "Checking for blocklist updates...",
+                BlocklistButtonState::UpdateAvailable => "Update blocklist",
+                BlocklistButtonState::Updating => "Updating blocklist...",
+                BlocklistButtonState::NoUpdates => "No updates found",
+            };
             ui.horizontal(|ui| {
-                let label = if updating {
-                    "Updating blocklist..."
-                } else if adblock::blocklist_file(&self.root).exists() {
-                    "Update community blocklist"
-                } else {
-                    "Download full community blocklist"
-                };
-                if ui
-                    .add_enabled(!updating, egui::Button::new(label))
-                    .clicked()
-                {
-                    self.adblock_updating.store(true, Ordering::Relaxed);
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                     let root = self.root.clone();
                     let tx = self.tx.clone();
-                    let flag = Arc::clone(&self.adblock_updating);
-                    let state = Arc::clone(&self.adblock);
-                    let cb = self.config.adblock_custom_block.clone();
-                    let ca = self.config.adblock_custom_allow.clone();
-                    thread::spawn(move || {
-                        let res = adblock::update_blocklist(&root).map(|count| {
-                            state.reload_rules(&root, &cb, &ca);
-                            format!("Updated community ad blocklist ({count} domains).")
+                    if self.adblock_btn == BlocklistButtonState::UpdateAvailable {
+                        self.adblock_btn = BlocklistButtonState::Updating;
+                        let state = Arc::clone(&self.adblock);
+                        let cb = self.config.adblock_custom_block.clone();
+                        let ca = self.config.adblock_custom_allow.clone();
+                        thread::spawn(move || {
+                            let res = adblock::update_blocklist(&root).map(|count| {
+                                state.reload_rules(&root, &cb, &ca);
+                                format!("Updated community ad blocklist ({count} domains).")
+                            });
+                            let _ = tx.send(Message::BlocklistUpdated(res));
                         });
-                        flag.store(false, Ordering::Relaxed);
-                        let _ = tx.send(Message::Done(res));
-                    });
+                    } else {
+                        self.adblock_btn = BlocklistButtonState::Checking;
+                        thread::spawn(move || {
+                            let res = adblock::check_blocklist_updates(&root);
+                            let _ = tx.send(Message::BlocklistChecked(res));
+                        });
+                    }
                 }
             });
         });
@@ -2809,6 +2837,31 @@ impl eframe::App for App {
                             self.vt_popup = Some(summary);
                         }
                         Err(e) => self.feedback(Err(e)),
+                    }
+                    self.refresh();
+                }
+                Message::BlocklistChecked(r) => match r {
+                    Ok(true) => {
+                        self.adblock_btn = BlocklistButtonState::UpdateAvailable;
+                    }
+                    Ok(false) => {
+                        self.adblock_btn = BlocklistButtonState::NoUpdates;
+                    }
+                    Err(e) => {
+                        self.adblock_btn = BlocklistButtonState::Idle;
+                        self.feedback(Err(e));
+                    }
+                },
+                Message::BlocklistUpdated(r) => {
+                    match r {
+                        Ok(msg) => {
+                            self.adblock_btn = BlocklistButtonState::NoUpdates;
+                            self.feedback(Ok(msg));
+                        }
+                        Err(e) => {
+                            self.adblock_btn = BlocklistButtonState::UpdateAvailable;
+                            self.feedback(Err(e));
+                        }
                     }
                     self.refresh();
                 }

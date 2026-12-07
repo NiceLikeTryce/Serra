@@ -36,11 +36,26 @@ unsafe fn entry(h: HWND) -> NOTIFYICONDATAW {
     n.uID = 1;
     n
 }
+unsafe fn load_tray_icon() -> HICON {
+    let instance = GetModuleHandleW(ptr::null());
+    let resource_id = 1usize as *const u16;
+    let w = GetSystemMetrics(SM_CXSMICON).max(16);
+    let h = GetSystemMetrics(SM_CYSMICON).max(16);
+    let icon = LoadImageW(instance, resource_id, IMAGE_ICON, w, h, LR_DEFAULTCOLOR) as HICON;
+    if !icon.is_null() {
+        return icon;
+    }
+    let fallback = LoadIconW(instance, resource_id);
+    if !fallback.is_null() {
+        return fallback;
+    }
+    LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+}
 unsafe fn add(h: HWND) {
     let mut n = entry(h);
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = INTERACT;
-    n.hIcon = LoadIconW(GetModuleHandleW(ptr::null()), std::ptr::dangling::<u16>());
+    n.hIcon = load_tray_icon();
     n.szTip = text("Serra · Open dashboard");
     Shell_NotifyIconW(NIM_ADD, &n);
 }
