@@ -128,6 +128,8 @@ pub struct App {
     findings: Vec<Finding>,
     vault: Vec<Entry>,
     net: network::NetSnapshot,
+    blocked_ips: Vec<String>,
+    blocked_ips_loaded: bool,
     adblock: Arc<AdBlockState>,
     adblock_input: String,
     adblock_btn: BlocklistButtonState,
@@ -400,6 +402,8 @@ impl App {
             findings: vec![],
             vault: vec![],
             net: network::NetSnapshot::default(),
+            blocked_ips: vec![],
+            blocked_ips_loaded: false,
             adblock,
             adblock_input: String::new(),
             adblock_btn: BlocklistButtonState::Idle,
@@ -1374,6 +1378,8 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
                         self.net = network::load_snapshot(&self.root);
+                        self.blocked_ips = network::list_blocked_ips();
+                        self.blocked_ips_loaded = true;
                     }
                 });
             });
@@ -1389,6 +1395,36 @@ impl App {
         if dirty {
             self.persist();
         }
+        if !self.blocked_ips_loaded {
+            self.blocked_ips = network::list_blocked_ips();
+            self.blocked_ips_loaded = true;
+        }
+        ui.add_space(6.);
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            d::heading(ui, "Blocked IPs");
+            if self.blocked_ips.is_empty() {
+                d::note(ui, "No IPs are currently blocked.");
+            } else {
+                let mut unblock_target: Option<String> = None;
+                for ip in &self.blocked_ips {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ip).font(d::bold(14.)));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Unblock").clicked() {
+                                unblock_target = Some(ip.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(ip) = unblock_target {
+                    let res = network::unblock_ip(&ip);
+                    self.feedback(res);
+                    self.blocked_ips = network::list_blocked_ips();
+                }
+            }
+        });
         ui.add_space(6.);
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
@@ -1409,6 +1445,7 @@ impl App {
                         if ui.small_button("Block IP").clicked() {
                             let res = network::block_ip(&c.remote_ip);
                             self.feedback(res);
+                            self.blocked_ips = network::list_blocked_ips();
                         }
                         if !c.path.is_empty() && ui.small_button("Block app").clicked() {
                             let res = network::block_app(std::path::Path::new(&c.path));

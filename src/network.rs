@@ -173,6 +173,55 @@ pub fn block_ip(ip: &str) -> Result<String> {
     Ok(format!("Blocked outgoing traffic to {parsed}."))
 }
 
+pub fn unblock_ip(ip: &str) -> Result<String> {
+    let parsed: Ipv4Addr = ip.trim().parse()?;
+    let rule_name = format!("Serra Block IP {parsed}");
+    let out = platform::system("netsh.exe")?
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "Could not remove firewall rule (administrator permission may be required)."
+    );
+    Ok(format!("Unblocked outgoing traffic to {parsed}."))
+}
+
+pub fn list_blocked_ips() -> Vec<String> {
+    let Ok(mut cmd) = platform::system("netsh.exe") else {
+        return Vec::new();
+    };
+    let Ok(out) = cmd
+        .args(["advfirewall", "firewall", "show", "rule", "name=all", "dir=out"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ips: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.split_once(':') {
+            let trimmed = rhs.trim();
+            if let Some(ip) = trimmed.strip_prefix("Serra Block IP ") {
+                let ip = ip.trim();
+                if ip.parse::<Ipv4Addr>().is_ok() && !ips.iter().any(|x| x == ip) {
+                    ips.push(ip.to_string());
+                }
+            }
+        }
+    }
+    ips.sort();
+    ips
+}
+
 pub fn block_app(path: &Path) -> Result<String> {
     ensure!(path.is_file(), "Program file not found.");
     let name = path
