@@ -44,7 +44,6 @@ impl Page {
 enum ProtectionTab {
     Realtime,
     Network,
-    AdBlocker,
     Startup,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1206,21 +1205,13 @@ impl App {
             }
             if d::segment(
                 ui,
-                &format!("Network ({})", self.net.connections.len()),
+                "Network & Blocking",
                 self.protection_tab == ProtectionTab::Network,
             ) {
                 self.net = network::load_snapshot(&self.root);
+                self.blocked_ips = network::list_blocked_ips();
+                self.blocked_ips_loaded = true;
                 self.protection_tab = ProtectionTab::Network;
-            }
-            if d::segment(
-                ui,
-                &format!(
-                    "Ad Blocker ({})",
-                    self.adblock.blocked_count.load(Ordering::Relaxed)
-                ),
-                self.protection_tab == ProtectionTab::AdBlocker,
-            ) {
-                self.protection_tab = ProtectionTab::AdBlocker;
             }
             if d::segment(
                 ui,
@@ -1235,7 +1226,6 @@ impl App {
         match self.protection_tab {
             ProtectionTab::Realtime => self.protection_realtime(ui),
             ProtectionTab::Network => self.protection_network(ui),
-            ProtectionTab::AdBlocker => self.protection_adblock(ui),
             ProtectionTab::Startup => self.protection_startup(ui),
         }
     }
@@ -1365,11 +1355,105 @@ impl App {
         }
     }
     fn protection_network(&mut self, ui: &mut egui::Ui) {
-        let mut dirty = false;
+        if !self.blocked_ips_loaded {
+            self.blocked_ips = network::list_blocked_ips();
+            self.blocked_ips_loaded = true;
+        }
+        let mode = self.config.adblock_mode;
+        let mut net_dirty = false;
+
+        // 1. Controls card (Ad & tracker blocking + connection monitor)
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
+            d::heading(ui, "System-wide ad and tracker blocking");
+            ui.add_space(4.);
             ui.horizontal(|ui| {
-                dirty |= ui
+                if d::segment(ui, "Off", mode == AdBlockMode::Off) && mode != AdBlockMode::Off {
+                    self.set_adblock_mode(AdBlockMode::Off);
+                }
+                if d::segment(ui, "AdGuard DNS", mode == AdBlockMode::AdGuardDns)
+                    && mode != AdBlockMode::AdGuardDns
+                {
+                    self.set_adblock_mode(AdBlockMode::AdGuardDns);
+                }
+                if d::segment(ui, "Local Blocker", mode == AdBlockMode::LocalBlocker)
+                    && mode != AdBlockMode::LocalBlocker
+                {
+                    self.set_adblock_mode(AdBlockMode::LocalBlocker);
+                }
+            });
+            if self.config.adblock_mode == AdBlockMode::LocalBlocker {
+                ui.add_space(4.);
+                let mut up = self.config.adblock_adguard_upstream;
+                if ui.checkbox(&mut up, "Use AdGuard DNS upstream").changed() {
+                    self.config.adblock_adguard_upstream = up;
+                    self.adblock
+                        .use_adguard_upstream
+                        .store(up, Ordering::Relaxed);
+                    self.persist();
+                }
+            }
+            let blocked = self.adblock.blocked_count.load(Ordering::Relaxed);
+            let rules = self.adblock.rule_count();
+            let status = match self.config.adblock_mode {
+                AdBlockMode::Off => "Automatic Windows DNS".to_string(),
+                AdBlockMode::AdGuardDns => format!(
+                    "AdGuard DNS ({} / {})",
+                    adblock::ADGUARD_PRIMARY,
+                    adblock::ADGUARD_SECONDARY
+                ),
+                AdBlockMode::LocalBlocker => self.adblock.status_text(),
+            };
+            ui.add_space(2.);
+            d::note(
+                ui,
+                format!("{status} · {rules} rules · {blocked} blocked this session"),
+            );
+            ui.add_space(4.);
+            let busy = matches!(
+                self.adblock_btn,
+                BlocklistButtonState::Checking | BlocklistButtonState::Updating
+            );
+            let label = match self.adblock_btn {
+                BlocklistButtonState::Idle => "Check for blocklist updates",
+                BlocklistButtonState::Checking => "Checking for blocklist updates...",
+                BlocklistButtonState::UpdateAvailable => "Update blocklist",
+                BlocklistButtonState::Updating => "Updating blocklist...",
+                BlocklistButtonState::NoUpdates => "Check for updates again",
+            };
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    let root = self.root.clone();
+                    let tx = self.tx.clone();
+                    if self.adblock_btn == BlocklistButtonState::UpdateAvailable {
+                        self.adblock_btn = BlocklistButtonState::Updating;
+                        let state = Arc::clone(&self.adblock);
+                        let cb = self.config.adblock_custom_block.clone();
+                        let ca = self.config.adblock_custom_allow.clone();
+                        thread::spawn(move || {
+                            let res = adblock::update_blocklist(&root).map(|count| {
+                                state.reload_rules(&root, &cb, &ca);
+                                format!("Updated community ad blocklist ({count} domains).")
+                            });
+                            let _ = tx.send(Message::BlocklistUpdated(res));
+                        });
+                    } else {
+                        self.adblock_btn = BlocklistButtonState::Checking;
+                        thread::spawn(move || {
+                            let res = adblock::check_blocklist_updates(&root);
+                            let _ = tx.send(Message::BlocklistChecked(res));
+                        });
+                    }
+                }
+                if self.adblock_btn == BlocklistButtonState::NoUpdates {
+                    d::note(ui, "No updates found");
+                }
+            });
+            ui.add_space(4.);
+            ui.separator();
+            ui.add_space(2.);
+            ui.horizontal(|ui| {
+                net_dirty |= ui
                     .checkbox(
                         &mut self.config.network_monitor,
                         "Monitor outgoing app connections",
@@ -1383,80 +1467,221 @@ impl App {
                     }
                 });
             });
-            d::note(
-                ui,
-                format!(
-                    "{} active connections · {} flagged this session",
-                    self.net.connections.len(),
-                    self.net.flagged_total
-                ),
-            );
         });
-        if dirty {
+        if net_dirty {
             self.persist();
         }
-        if !self.blocked_ips_loaded {
-            self.blocked_ips = network::list_blocked_ips();
-            self.blocked_ips_loaded = true;
-        }
+
+        // 2. Unified Block & Allow Lists card (all collapsible, default collapsed)
         ui.add_space(6.);
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
-            d::heading(ui, "Blocked IPs");
-            if self.blocked_ips.is_empty() {
-                d::note(ui, "No IPs are currently blocked.");
-            } else {
-                let mut unblock_target: Option<String> = None;
-                for ip in &self.blocked_ips {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ip).font(d::bold(14.)));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Unblock").clicked() {
-                                unblock_target = Some(ip.clone());
-                            }
-                        });
-                    });
-                }
-                if let Some(ip) = unblock_target {
-                    let res = network::unblock_ip(&ip);
-                    self.feedback(res);
-                    self.blocked_ips = network::list_blocked_ips();
-                }
-            }
-        });
-        ui.add_space(6.);
-        d::card(ui).show(ui, |ui| {
-            d::stretch(ui);
-            d::heading(ui, "Active connections");
-            if self.net.connections.is_empty() {
-                d::note(ui, "No active public internet connections detected.");
-            }
-            let conns = self.net.connections.clone();
-            for c in conns {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&c.app).font(d::bold(14.)));
-                    ui.label(format!("→ {}:{}", c.remote_ip, c.remote_port));
-                    if c.suspicious {
-                        ui.colored_label(ui.visuals().error_fg_color, "Flagged");
+            d::heading(ui, "Block & allow lists");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.adblock_input)
+                        .hint_text("example.com")
+                        .desired_width(220.),
+                );
+                if ui.button("Block").clicked() {
+                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
+                        if !self.config.adblock_custom_block.contains(&d_clean) {
+                            self.config.adblock_custom_block.push(d_clean);
+                        }
+                        self.adblock_input.clear();
+                        self.adblock.reload_rules(
+                            &self.root,
+                            &self.config.adblock_custom_block,
+                            &self.config.adblock_custom_allow,
+                        );
+                        self.persist();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Block IP").clicked() {
-                            let res = network::block_ip(&c.remote_ip);
+                }
+                if ui.button("Allow").clicked() {
+                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
+                        if !self.config.adblock_custom_allow.contains(&d_clean) {
+                            self.config.adblock_custom_allow.push(d_clean);
+                        }
+                        self.adblock_input.clear();
+                        self.adblock.reload_rules(
+                            &self.root,
+                            &self.config.adblock_custom_block,
+                            &self.config.adblock_custom_allow,
+                        );
+                        self.persist();
+                    }
+                }
+            });
+            ui.add_space(4.);
+
+            // Blocked websites (collapsed by default)
+            let blocked_sites_count = self.config.adblock_custom_block.len();
+            egui::CollapsingHeader::new(format!("Blocked websites ({blocked_sites_count})"))
+                .id_salt("net_blocked_websites")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if self.config.adblock_custom_block.is_empty() {
+                        d::note(ui, "No custom blocked websites.");
+                    } else {
+                        let mut remove_idx = None;
+                        for (i, item) in self.config.adblock_custom_block.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(item);
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.config.adblock_custom_block.remove(i);
+                            self.adblock.reload_rules(
+                                &self.root,
+                                &self.config.adblock_custom_block,
+                                &self.config.adblock_custom_allow,
+                            );
+                            self.persist();
+                        }
+                    }
+                });
+
+            // Allowed websites (collapsed by default)
+            let allowed_sites_count = self.config.adblock_custom_allow.len();
+            egui::CollapsingHeader::new(format!("Allowed websites ({allowed_sites_count})"))
+                .id_salt("net_allowed_websites")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if self.config.adblock_custom_allow.is_empty() {
+                        d::note(ui, "No custom allowed websites.");
+                    } else {
+                        let mut remove_idx = None;
+                        for (i, item) in self.config.adblock_custom_allow.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(item);
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.config.adblock_custom_allow.remove(i);
+                            self.adblock.reload_rules(
+                                &self.root,
+                                &self.config.adblock_custom_block,
+                                &self.config.adblock_custom_allow,
+                            );
+                            self.persist();
+                        }
+                    }
+                });
+
+            // Blocked IPs (collapsed by default)
+            let blocked_ip_count = self.blocked_ips.len();
+            egui::CollapsingHeader::new(format!("Blocked IPs ({blocked_ip_count})"))
+                .id_salt("net_blocked_ips")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if self.blocked_ips.is_empty() {
+                        d::note(ui, "No IPs are currently blocked.");
+                    } else {
+                        let mut unblock_target: Option<String> = None;
+                        for ip in &self.blocked_ips {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(ip).font(d::bold(13.)));
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Unblock").clicked() {
+                                        unblock_target = Some(ip.clone());
+                                    }
+                                });
+                            });
+                        }
+                        if let Some(ip) = unblock_target {
+                            let res = network::unblock_ip(&ip);
                             self.feedback(res);
                             self.blocked_ips = network::list_blocked_ips();
                         }
-                        if !c.path.is_empty() && ui.small_button("Block app").clicked() {
-                            let res = network::block_app(std::path::Path::new(&c.path));
-                            self.feedback(res);
-                        }
-                    });
+                    }
                 });
-                if !c.reason.is_empty() {
-                    ui.colored_label(ui.visuals().warn_fg_color, &c.reason);
+
+            // Recently blocked domains (collapsed by default)
+            let recent = self.adblock.recent_blocked();
+            egui::CollapsingHeader::new(format!("Recently blocked ({})", recent.len()))
+                .id_salt("net_recently_blocked")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if recent.is_empty() {
+                        d::note(ui, "No domains blocked yet in this session.");
+                    } else {
+                        let mut allow_domain = None;
+                        for ev in recent {
+                            ui.horizontal(|ui| {
+                                ui.label(&ev.domain);
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Allow").clicked() {
+                                        allow_domain = Some(ev.domain.clone());
+                                    }
+                                    d::note(ui, when(ev.at));
+                                });
+                            });
+                        }
+                        if let Some(dom) = allow_domain {
+                            if !self.config.adblock_custom_allow.contains(&dom) {
+                                self.config.adblock_custom_allow.push(dom);
+                                self.adblock.reload_rules(
+                                    &self.root,
+                                    &self.config.adblock_custom_block,
+                                    &self.config.adblock_custom_allow,
+                                );
+                                self.persist();
+                            }
+                        }
+                    }
+                });
+        });
+
+        // 3. Active connections card (collapsible, collapsed by default)
+        ui.add_space(6.);
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            let conn_count = self.net.connections.len();
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Active connections ({conn_count})")).font(d::bold(15.)),
+            )
+            .id_salt("net_active_connections")
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.net.connections.is_empty() {
+                    d::note(ui, "No active public internet connections detected.");
                 }
-            }
+                let conns = self.net.connections.clone();
+                for c in conns {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&c.app).font(d::bold(14.)));
+                        ui.label(format!("→ {}:{}", c.remote_ip, c.remote_port));
+                        if c.suspicious {
+                            ui.colored_label(ui.visuals().error_fg_color, "Flagged");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Block IP").clicked() {
+                                let res = network::block_ip(&c.remote_ip);
+                                self.feedback(res);
+                                self.blocked_ips = network::list_blocked_ips();
+                            }
+                            if !c.path.is_empty() && ui.small_button("Block app").clicked() {
+                                let res = network::block_app(std::path::Path::new(&c.path));
+                                self.feedback(res);
+                            }
+                        });
+                    });
+                    if !c.reason.is_empty() {
+                        ui.colored_label(ui.visuals().warn_fg_color, &c.reason);
+                    }
+                }
+            });
         });
     }
     fn set_adblock_mode(&mut self, mode: AdBlockMode) {
@@ -1504,223 +1729,6 @@ impl App {
                 }
             }
         }
-    }
-    fn protection_adblock(&mut self, ui: &mut egui::Ui) {
-        let mode = self.config.adblock_mode;
-        d::card(ui).show(ui, |ui| {
-            d::stretch(ui);
-            d::heading(ui, "System-wide ad and tracker blocking");
-            d::note(
-                ui,
-                "Choose between Serra's built-in local blocker (like a mini Pi-hole) or one-click AdGuard DNS for Windows.",
-            );
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                if d::segment(ui, "Off", mode == AdBlockMode::Off) && mode != AdBlockMode::Off {
-                    self.set_adblock_mode(AdBlockMode::Off);
-                }
-                if d::segment(ui, "AdGuard DNS", mode == AdBlockMode::AdGuardDns)
-                    && mode != AdBlockMode::AdGuardDns
-                {
-                    self.set_adblock_mode(AdBlockMode::AdGuardDns);
-                }
-                if d::segment(ui, "Local Blocker", mode == AdBlockMode::LocalBlocker)
-                    && mode != AdBlockMode::LocalBlocker
-                {
-                    self.set_adblock_mode(AdBlockMode::LocalBlocker);
-                }
-            });
-            ui.add_space(6.);
-            let mut up = self.config.adblock_adguard_upstream;
-            if ui
-                .checkbox(
-                    &mut up,
-                    "Use AdGuard DNS upstream when Local Blocker is active",
-                )
-                .changed()
-            {
-                self.config.adblock_adguard_upstream = up;
-                self.adblock
-                    .use_adguard_upstream
-                    .store(up, Ordering::Relaxed);
-                self.persist();
-            }
-            let blocked = self.adblock.blocked_count.load(Ordering::Relaxed);
-            let allowed = self.adblock.allowed_count.load(Ordering::Relaxed);
-            let rules = self.adblock.rule_count();
-            let status = match self.config.adblock_mode {
-                AdBlockMode::Off => "Automatic Windows DNS".to_string(),
-                AdBlockMode::AdGuardDns => {
-                    format!(
-                        "Active: AdGuard DNS ({} / {})",
-                        adblock::ADGUARD_PRIMARY,
-                        adblock::ADGUARD_SECONDARY
-                    )
-                }
-                AdBlockMode::LocalBlocker => self.adblock.status_text(),
-            };
-            d::note(
-                ui,
-                format!("{status} · {rules} blocked domains loaded · {blocked} blocked · {allowed} allowed"),
-            );
-            ui.add_space(4.);
-            let busy = matches!(
-                self.adblock_btn,
-                BlocklistButtonState::Checking | BlocklistButtonState::Updating
-            );
-            let label = match self.adblock_btn {
-                BlocklistButtonState::Idle => "Check for blocklist updates",
-                BlocklistButtonState::Checking => "Checking for blocklist updates...",
-                BlocklistButtonState::UpdateAvailable => "Update blocklist",
-                BlocklistButtonState::Updating => "Updating blocklist...",
-                BlocklistButtonState::NoUpdates => "Check for updates again",
-            };
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                    let root = self.root.clone();
-                    let tx = self.tx.clone();
-                    if self.adblock_btn == BlocklistButtonState::UpdateAvailable {
-                        self.adblock_btn = BlocklistButtonState::Updating;
-                        let state = Arc::clone(&self.adblock);
-                        let cb = self.config.adblock_custom_block.clone();
-                        let ca = self.config.adblock_custom_allow.clone();
-                        thread::spawn(move || {
-                            let res = adblock::update_blocklist(&root).map(|count| {
-                                state.reload_rules(&root, &cb, &ca);
-                                format!("Updated community ad blocklist ({count} domains).")
-                            });
-                            let _ = tx.send(Message::BlocklistUpdated(res));
-                        });
-                    } else {
-                        self.adblock_btn = BlocklistButtonState::Checking;
-                        thread::spawn(move || {
-                            let res = adblock::check_blocklist_updates(&root);
-                            let _ = tx.send(Message::BlocklistChecked(res));
-                        });
-                    }
-                }
-                if self.adblock_btn == BlocklistButtonState::NoUpdates {
-                    d::note(ui, "No updates found");
-                }
-            });
-        });
-        ui.add_space(6.);
-        d::card(ui).show(ui, |ui| {
-            d::stretch(ui);
-            d::heading(ui, "Custom block & allow list");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.adblock_input)
-                        .hint_text("example.com")
-                        .desired_width(240.),
-                );
-                if ui.button("Block").clicked() {
-                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
-                        if !self.config.adblock_custom_block.contains(&d_clean) {
-                            self.config.adblock_custom_block.push(d_clean);
-                        }
-                        self.adblock_input.clear();
-                        self.adblock.reload_rules(
-                            &self.root,
-                            &self.config.adblock_custom_block,
-                            &self.config.adblock_custom_allow,
-                        );
-                        self.persist();
-                    }
-                }
-                if ui.button("Allow").clicked() {
-                    if let Some(d_clean) = adblock::normalize_domain(&self.adblock_input) {
-                        if !self.config.adblock_custom_allow.contains(&d_clean) {
-                            self.config.adblock_custom_allow.push(d_clean);
-                        }
-                        self.adblock_input.clear();
-                        self.adblock.reload_rules(
-                            &self.root,
-                            &self.config.adblock_custom_block,
-                            &self.config.adblock_custom_allow,
-                        );
-                        self.persist();
-                    }
-                }
-            });
-            if !self.config.adblock_custom_block.is_empty()
-                || !self.config.adblock_custom_allow.is_empty()
-            {
-                let mut remove_block = None;
-                let mut remove_allow = None;
-                for (i, d_item) in self.config.adblock_custom_block.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Blocked: {d_item}"));
-                        if ui.small_button("Remove").clicked() {
-                            remove_block = Some(i);
-                        }
-                    });
-                }
-                for (i, d_item) in self.config.adblock_custom_allow.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Allowed: {d_item}"));
-                        if ui.small_button("Remove").clicked() {
-                            remove_allow = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove_block {
-                    self.config.adblock_custom_block.remove(i);
-                    self.adblock.reload_rules(
-                        &self.root,
-                        &self.config.adblock_custom_block,
-                        &self.config.adblock_custom_allow,
-                    );
-                    self.persist();
-                }
-                if let Some(i) = remove_allow {
-                    self.config.adblock_custom_allow.remove(i);
-                    self.adblock.reload_rules(
-                        &self.root,
-                        &self.config.adblock_custom_block,
-                        &self.config.adblock_custom_allow,
-                    );
-                    self.persist();
-                }
-            }
-        });
-        ui.add_space(6.);
-        d::card(ui).show(ui, |ui| {
-            d::stretch(ui);
-            d::heading(ui, "Recently blocked");
-            let recent = self.adblock.recent_blocked();
-            if recent.is_empty() {
-                d::note(
-                    ui,
-                    "No domains blocked yet in this session. Turn on Local Blocker to log blocked ad and tracker requests.",
-                );
-            } else {
-                let mut allow_domain = None;
-                for ev in recent {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(&ev.domain);
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Allow").clicked() {
-                                allow_domain = Some(ev.domain.clone());
-                            }
-                            d::note(ui, when(ev.at));
-                        });
-                    });
-                }
-                if let Some(dom) = allow_domain {
-                    if !self.config.adblock_custom_allow.contains(&dom) {
-                        self.config.adblock_custom_allow.push(dom);
-                        self.adblock.reload_rules(
-                            &self.root,
-                            &self.config.adblock_custom_block,
-                            &self.config.adblock_custom_allow,
-                        );
-                        self.persist();
-                    }
-                }
-            }
-        });
     }
     fn protection_startup(&mut self, ui: &mut egui::Ui) {
         if !self.startup_loaded {
