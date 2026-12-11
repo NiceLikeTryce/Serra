@@ -261,7 +261,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
         let Ok(cfg) = Config::load(&root) else {
             continue;
         };
-        if !cfg.network_monitor {
+        if !cfg.network_monitor || cfg.is_paused() {
             continue;
         }
         if let Ok(v) = fs::metadata(root.join("definitions.json")).and_then(|m| m.modified()) {

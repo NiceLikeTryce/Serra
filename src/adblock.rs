@@ -109,10 +109,21 @@ pub enum AdBlockMode {
     AdGuardDns,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockedEvent {
     pub at: u64,
     pub domain: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdBlockSnapshot {
+    pub running: bool,
+    pub blocked: u64,
+    pub allowed: u64,
+    pub rules: usize,
+    pub status: String,
+    pub recent: Vec<BlockedEvent>,
 }
 
 #[derive(Clone, Default)]
@@ -332,6 +343,21 @@ impl AdBlockState {
             .unwrap_or_default()
     }
 
+    pub fn snapshot(&self) -> AdBlockSnapshot {
+        AdBlockSnapshot {
+            running: self.running.load(Ordering::Relaxed),
+            blocked: self.blocked_count.load(Ordering::Relaxed),
+            allowed: self.allowed_count.load(Ordering::Relaxed),
+            rules: self.rule_count(),
+            status: self.status_text(),
+            recent: self.recent_blocked(),
+        }
+    }
+
+    pub fn save_snapshot(&self, root: &Path) {
+        let _ = store::save(&root.join("adblock_status.json"), &self.snapshot());
+    }
+
     pub fn start(self: &Arc<Self>) -> Result<String> {
         if self.running.load(Ordering::Relaxed) {
             return Ok(self
@@ -518,6 +544,21 @@ pub fn update_blocklist(root: &Path) -> Result<usize> {
 
 pub fn blocklist_file(root: &Path) -> PathBuf {
     root.join("adblock_hosts.txt")
+}
+
+pub fn load_snapshot(root: &Path) -> AdBlockSnapshot {
+    store::read(&root.join("adblock_status.json")).unwrap_or_default()
+}
+
+pub fn blocklist_update_due(root: &Path) -> bool {
+    let path = blocklist_file(root);
+    let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    age >= Duration::from_secs(7 * 86_400)
 }
 
 pub fn apply_windows_dns(mode: AdBlockMode, local_ip: &str) -> Result<String> {

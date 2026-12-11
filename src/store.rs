@@ -70,6 +70,8 @@ pub struct Config {
     pub adblock_custom_block: Vec<String>,
     #[serde(default)]
     pub adblock_custom_allow: Vec<String>,
+    #[serde(default)]
+    pub paused_until: u64,
     pub auto: bool,
     pub realtime: bool,
     pub folders: Vec<PathBuf>,
@@ -128,6 +130,20 @@ fn default_scan_hour() -> u32 {
     2
 }
 impl Config {
+    pub fn is_paused(&self) -> bool {
+        self.paused_until > now()
+    }
+    pub fn pause_label(&self) -> Option<String> {
+        let cur = now();
+        if self.paused_until <= cur {
+            return None;
+        }
+        if self.paused_until == u64::MAX {
+            return Some("Paused until resumed".into());
+        }
+        let mins = self.paused_until.saturating_sub(cur).div_ceil(60).max(1);
+        Some(format!("Game Mode · {mins} min left"))
+    }
     pub fn initial() -> Self {
         Self {
             appearance: Appearance::Light,
@@ -151,6 +167,7 @@ impl Config {
             adblock_adguard_upstream: true,
             adblock_custom_block: Vec::new(),
             adblock_custom_allow: Vec::new(),
+            paused_until: 0,
             auto: true,
             realtime: true,
             folders: crate::platform::ingress(),
@@ -711,5 +728,20 @@ mod tests {
         let legacy = r#"{"path":"C:\\test.exe","digest":"abc","name":"Test","confirmed":true,"at":1,"origin":"Quick scan","detail":""}"#;
         let parsed: Finding = serde_json::from_str(legacy).unwrap();
         assert!(parsed.vt.is_none());
+    }
+
+    #[test]
+    fn pause_mode_handles_timed_and_indefinite_pauses() {
+        let mut cfg = Config::initial();
+        assert!(!cfg.is_paused());
+        assert!(cfg.pause_label().is_none());
+
+        cfg.paused_until = now() + 900;
+        assert!(cfg.is_paused());
+        assert!(cfg.pause_label().unwrap().contains("Game Mode"));
+
+        cfg.paused_until = u64::MAX;
+        assert!(cfg.is_paused());
+        assert_eq!(cfg.pause_label().as_deref(), Some("Paused until resumed"));
     }
 }

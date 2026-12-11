@@ -55,6 +55,7 @@ enum FindingsTab {
 enum Message {
     Progress(Report, PathBuf),
     Scanned(Result<Report>),
+    HealthChecked(Result<(bool, String)>),
     FindingsScanned(Result<FindingsScanSummary>),
     VtScanned(Result<context::VtScanSummary>),
     BlocklistChecked(Result<bool>),
@@ -130,8 +131,11 @@ pub struct App {
     blocked_ips: Vec<String>,
     blocked_ips_loaded: bool,
     adblock: Arc<AdBlockState>,
+    adblock_snap: adblock::AdBlockSnapshot,
     adblock_input: String,
     adblock_btn: BlocklistButtonState,
+    review_selected: std::collections::HashSet<String>,
+    health_check: Option<(bool, String)>,
     startup_items: Vec<startup::StartupItem>,
     extensions: Vec<startup::BrowserExtension>,
     startup_loaded: bool,
@@ -151,6 +155,18 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     confirm: Option<Confirm>,
     exit: bool,
+}
+fn finding_verdict(f: &Finding) -> (&'static str, bool) {
+    if f.confirmed || f.vt.as_ref().is_some_and(|v| v.malicious > 0) {
+        ("Dangerous", true)
+    } else if f.vt.as_ref().is_some_and(|v| v.suspicious > 0)
+        || f.detail.to_ascii_lowercase().contains("suspicious")
+        || f.name.to_ascii_lowercase().contains("rapid")
+    {
+        ("Suspicious", true)
+    } else {
+        ("Likely safe", false)
+    }
 }
 fn finding_title(name: &str) -> &str {
     if name == "Rapid bulk file changes detected" {
@@ -368,8 +384,10 @@ impl App {
             &config.adblock_custom_allow,
             config.adblock_adguard_upstream,
         );
+        let watch_running =
+            platform::Instance::present(&platform::Instance::monitor_name(&root));
         match config.adblock_mode {
-            AdBlockMode::LocalBlocker => {
+            AdBlockMode::LocalBlocker if !watch_running => {
                 if let Ok(ip) = adblock.start() {
                     thread::spawn(move || {
                         let _ = adblock::apply_windows_dns(AdBlockMode::LocalBlocker, &ip);
@@ -381,7 +399,7 @@ impl App {
                     let _ = adblock::apply_windows_dns(AdBlockMode::AdGuardDns, "");
                 });
             }
-            AdBlockMode::Off => {}
+            _ => {}
         }
         let mut s = Self {
             minimize_once,
@@ -390,7 +408,7 @@ impl App {
             root,
             config,
             health: Health::default(),
-            monitor_live: false,
+            monitor_live: watch_running,
             update: Update::default(),
             page: Page::Home,
             protection_tab: ProtectionTab::Realtime,
@@ -404,8 +422,11 @@ impl App {
             blocked_ips: vec![],
             blocked_ips_loaded: false,
             adblock,
+            adblock_snap: adblock::AdBlockSnapshot::default(),
             adblock_input: String::new(),
             adblock_btn: BlocklistButtonState::Idle,
+            review_selected: Default::default(),
+            health_check: None,
             startup_items: vec![],
             extensions: vec![],
             startup_loaded: false,
@@ -436,6 +457,8 @@ impl App {
         self.update = store::read(&self.root.join("update.json")).unwrap_or_default();
         self.findings = store::items(&self.root.join("findings"));
         self.findings.sort_by_key(|v| std::cmp::Reverse(v.at));
+        self.review_selected
+            .retain(|id| self.findings.iter().any(|f| f.id() == *id));
         self.vault = store::items(&self.root.join("vault"));
         self.selected
             .retain(|key| self.vault.iter().any(|entry| &entry.key == key));
@@ -444,7 +467,73 @@ impl App {
             .into_iter()
             .max_by_key(|r| r.ended);
         self.net = network::load_snapshot(&self.root);
+        self.adblock_snap = adblock::load_snapshot(&self.root);
         self.poll = Instant::now()
+    }
+    fn effective_adblock(&self) -> adblock::AdBlockSnapshot {
+        if self.monitor_live && self.adblock_snap.running {
+            self.adblock_snap.clone()
+        } else {
+            self.adblock.snapshot()
+        }
+    }
+    fn set_pause(&mut self, until: u64) {
+        self.config.paused_until = until;
+        self.persist();
+        self.notice = if until == 0 {
+            "Protection resumed.".into()
+        } else if until == u64::MAX {
+            "Game Mode on until you resume.".into()
+        } else {
+            let mins = until.saturating_sub(store::now()).div_ceil(60);
+            format!("Game Mode on for {mins} minutes.")
+        };
+        self.failed = false;
+    }
+    fn health_check_now(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        self.notice.clear();
+        self.health_check = None;
+        self.job = Some("Health Check".into());
+        self.progress = Some((Report::default(), PathBuf::new()));
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let (root, cancel, tx, ctx) = (
+            self.root.clone(),
+            self.cancel.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        let needs_defs = self.update.rules == 0
+            || store::now().saturating_sub(self.update.checked) > 86_400;
+        let realtime_on = self.config.realtime && !self.config.is_paused();
+        thread::spawn(move || {
+            let res = (|| -> Result<(bool, String)> {
+                if needs_defs {
+                    let _ = definitions::update(&root);
+                }
+                let report = engine::scan(&root, Kind::Quick, vec![], &cancel, |r, p| {
+                    let _ = tx.send(Message::Progress(r.clone(), p.into()));
+                    ctx.request_repaint();
+                })?;
+                let review_count = store::items::<Finding>(&root.join("findings")).len();
+                let all_good = realtime_on && report.detected == 0 && review_count == 0;
+                let msg = if all_good {
+                    format!("All good · checked {} files, no threats found.", report.scanned)
+                } else if report.detected > 0 || review_count > 0 {
+                    format!(
+                        "Needs attention · {} item(s) waiting in Findings.",
+                        review_count.max(report.detected as usize)
+                    )
+                } else {
+                    "Needs attention · real-time protection is paused.".into()
+                };
+                Ok((all_good, msg))
+            })();
+            let _ = tx.send(Message::HealthChecked(res));
+            ctx.request_repaint();
+        });
     }
     fn healthy(&self) -> bool {
         self.config.realtime
@@ -456,6 +545,12 @@ impl App {
             && self.health.detail.is_empty()
     }
     fn status(&self) -> (&'static str, String) {
+        if let Some(label) = self.config.pause_label() {
+            return (
+                "Game Mode active",
+                format!("{label} · background scans and popups are silenced."),
+            );
+        }
         if !self.config.realtime {
             return (
                 "Protection is paused",
@@ -507,6 +602,7 @@ impl App {
                 || self.config.live_monitor
                 || self.config.network_monitor
                 || self.config.usb_guard
+                || self.config.adblock_mode == AdBlockMode::LocalBlocker
                 || self.config.scan_schedule != ScanSchedule::Off
             {
                 platform::launch_watch()?
@@ -855,10 +951,23 @@ impl App {
             });
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
+                if self.config.is_paused() {
+                    if d::primary(ui, "Resume protection").clicked() {
+                        self.set_pause(0);
+                    }
+                } else if ui
+                    .add_enabled(
+                        self.job.is_none() && self.bg_scan.is_none(),
+                        d::primary_button("Health Check"),
+                    )
+                    .clicked()
+                {
+                    self.health_check_now(ctx);
+                }
                 if ui
                     .add_enabled(
                         self.job.is_none() && self.bg_scan.is_none(),
-                        d::primary_button("Quick scan"),
+                        egui::Button::new("Quick scan"),
                     )
                     .clicked()
                 {
@@ -868,7 +977,83 @@ impl App {
                     self.kind = Kind::Custom;
                     self.page = Page::Scan;
                 }
+                d::note(ui, "Tip: drop any file or folder here to scan");
             });
+            if let Some((ok, summary)) = &self.health_check {
+                ui.add_space(4.);
+                let color = if *ok {
+                    palette.accent
+                } else {
+                    palette.warning
+                };
+                ui.label(RichText::new(summary).font(d::bold(13.5)).color(color));
+            }
+        });
+        ui.add_space(6.);
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            let mut dirty = false;
+            ui.horizontal_wrapped(|ui| {
+                dirty |= ui
+                    .checkbox(&mut self.config.realtime, "Real-time")
+                    .changed();
+                dirty |= ui
+                    .checkbox(&mut self.config.network_monitor, "Network")
+                    .changed();
+                ui.separator();
+                ui.label(RichText::new("Ad Blocker:").font(d::bold(13.)));
+                let mode = self.config.adblock_mode;
+                if d::segment(ui, "Off", mode == AdBlockMode::Off) && mode != AdBlockMode::Off {
+                    self.set_adblock_mode(AdBlockMode::Off);
+                }
+                if d::segment(ui, "AdGuard", mode == AdBlockMode::AdGuardDns)
+                    && mode != AdBlockMode::AdGuardDns
+                {
+                    self.set_adblock_mode(AdBlockMode::AdGuardDns);
+                }
+                if d::segment(ui, "Local", mode == AdBlockMode::LocalBlocker)
+                    && mode != AdBlockMode::LocalBlocker
+                {
+                    self.set_adblock_mode(AdBlockMode::LocalBlocker);
+                }
+                ui.separator();
+                ui.label(RichText::new("Game Mode:").font(d::bold(13.)))
+                    .on_hover_text("Silences background scans and popups while gaming");
+                if self.config.is_paused() {
+                    if ui
+                        .small_button("Resume scans")
+                        .on_hover_text("Turn background scans and popups back on now")
+                        .clicked()
+                    {
+                        self.set_pause(0);
+                    }
+                } else {
+                    if ui
+                        .small_button("Pause 15 min")
+                        .on_hover_text("Pause background scans and popups for 15 minutes")
+                        .clicked()
+                    {
+                        self.set_pause(store::now() + 15 * 60);
+                    }
+                    if ui
+                        .small_button("Pause 1 hr")
+                        .on_hover_text("Pause background scans and popups for 1 hour")
+                        .clicked()
+                    {
+                        self.set_pause(store::now() + 60 * 60);
+                    }
+                    if ui
+                        .small_button("Pause until resumed")
+                        .on_hover_text("Pause background scans and popups until you click Resume")
+                        .clicked()
+                    {
+                        self.set_pause(u64::MAX);
+                    }
+                }
+            });
+            if dirty {
+                self.persist();
+            }
         });
         ui.add_space(6.);
         ui.columns(3, |cols| {
@@ -1393,8 +1578,9 @@ impl App {
                     self.persist();
                 }
             }
-            let blocked = self.adblock.blocked_count.load(Ordering::Relaxed);
-            let rules = self.adblock.rule_count();
+            let snap = self.effective_adblock();
+            let blocked = snap.blocked;
+            let rules = snap.rules;
             let status = match self.config.adblock_mode {
                 AdBlockMode::Off => "Automatic Windows DNS".to_string(),
                 AdBlockMode::AdGuardDns => format!(
@@ -1402,7 +1588,13 @@ impl App {
                     adblock::ADGUARD_PRIMARY,
                     adblock::ADGUARD_SECONDARY
                 ),
-                AdBlockMode::LocalBlocker => self.adblock.status_text(),
+                AdBlockMode::LocalBlocker => {
+                    if snap.running {
+                        snap.status
+                    } else {
+                        "Starting in background...".to_string()
+                    }
+                }
             };
             ui.add_space(2.);
             d::note(
@@ -1607,7 +1799,7 @@ impl App {
                 });
 
             // Recently blocked domains (collapsed by default)
-            let recent = self.adblock.recent_blocked();
+            let recent = self.effective_adblock().recent;
             egui::CollapsingHeader::new(format!("Recently blocked ({})", recent.len()))
                 .id_salt("net_recently_blocked")
                 .default_open(false)
@@ -1687,6 +1879,16 @@ impl App {
     fn set_adblock_mode(&mut self, mode: AdBlockMode) {
         match mode {
             AdBlockMode::LocalBlocker => {
+                if self.monitor_live {
+                    self.adblock.stop();
+                    self.config.adblock_mode = AdBlockMode::LocalBlocker;
+                    self.persist();
+                    self.feedback(Ok(
+                        "Local Blocker enabled in background (stays on when window closes)."
+                            .into(),
+                    ));
+                    return;
+                }
                 let local_ip = match self.adblock.start() {
                     Ok(ip) => ip,
                     Err(err) => {
@@ -2375,26 +2577,60 @@ impl App {
                 let mut remove_one: Option<Finding> = None;
                 let mut whitelist_dir: Option<PathBuf> = None;
                 let mut clear_all = false;
+                let mut dismiss_selected = false;
+                let mut quarantine_selected = false;
+                let palette = d::Palette::from_visuals(ui.visuals());
                 d::card(ui).show(ui, |ui| {
                     d::stretch(ui);
                     if self.findings.is_empty() {
                         d::note(ui, "No files awaiting review.");
                         return;
                     }
-                    if self.findings.len() > 1 {
-                        ui.horizontal(|ui| {
-                            d::note(ui, format!("{} items", self.findings.len()));
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if d::ghost_button(ui, "Remove all", true)
-                                    .on_hover_text("Clear all findings from this list")
-                                    .clicked()
+                    ui.horizontal_wrapped(|ui| {
+                        let all_selected = !self.findings.is_empty()
+                            && self
+                                .findings
+                                .iter()
+                                .all(|f| self.review_selected.contains(&f.id()));
+                        let mut toggle_all = all_selected;
+                        if ui.checkbox(&mut toggle_all, "Select all").changed() {
+                            if toggle_all {
+                                for f in &self.findings {
+                                    self.review_selected.insert(f.id());
+                                }
+                            } else {
+                                self.review_selected.clear();
+                            }
+                        }
+                        let sel_count = self.review_selected.len();
+                        if sel_count > 0 {
+                            ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                if d::subtle_button(
+                                    ui,
+                                    &format!("Quarantine selected ({sel_count})"),
+                                )
+                                .clicked()
                                 {
-                                    clear_all = true;
+                                    quarantine_selected = true;
                                 }
                             });
+                            if d::ghost_button(ui, &format!("Dismiss selected ({sel_count})"), true)
+                                .clicked()
+                            {
+                                dismiss_selected = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if self.findings.len() > 1
+                                && d::ghost_button(ui, "Remove all", true)
+                                    .on_hover_text("Clear all findings from this list")
+                                    .clicked()
+                            {
+                                clear_all = true;
+                            }
                         });
-                        ui.separator();
-                    }
+                    });
+                    ui.separator();
                     for (idx, f) in self.findings.iter().take(100).enumerate() {
                         if idx > 0 {
                             ui.separator();
@@ -2402,73 +2638,107 @@ impl App {
                         let dir = finding_directory(f);
                         let is_dir = is_directory_finding(f);
                         let full_path = f.path.display().to_string();
-                        ui.push_id(f.id(), |ui| {
+                        let (verdict_text, is_threat) = finding_verdict(f);
+                        let verdict_color = match verdict_text {
+                            "Dangerous" => ui.visuals().error_fg_color,
+                            "Suspicious" => ui.visuals().warn_fg_color,
+                            _ => palette.accent,
+                        };
+                        let fid = f.id();
+                        ui.push_id(&fid, |ui| {
                             ui.horizontal(|ui| {
+                                let mut checked = self.review_selected.contains(&fid);
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.review_selected.insert(fid.clone());
+                                    } else {
+                                        self.review_selected.remove(&fid);
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(verdict_text)
+                                        .font(d::bold(12.))
+                                        .color(verdict_color),
+                                );
                                 ui.label(RichText::new(finding_title(&f.name)).font(d::bold(14.)));
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if d::ghost_button(ui, "Remove", true)
+                                    if d::ghost_button(ui, "Dismiss", true)
                                         .on_hover_text("Remove from findings")
                                         .clicked()
                                     {
                                         remove_one = Some(f.clone());
                                     }
-                                    if d::subtle_button(ui, "Whitelist")
+                                    if (f.vt.is_some() || !f.detail.is_empty())
+                                        && d::subtle_button(ui, "Details")
+                                            .on_hover_text("View detailed threat results")
+                                            .clicked()
+                                    {
+                                        self.detail_popup = Some(f.clone());
+                                    }
+                                    if is_threat && !is_dir {
+                                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                                            if d::primary(ui, "Quarantine").clicked() {
+                                                self.confirm = Some(Confirm::Isolate(f.clone()));
+                                            }
+                                        });
+                                    } else if d::primary(ui, "Allow")
                                         .on_hover_text(format!("Whitelist {}", dir.display()))
                                         .clicked()
                                     {
                                         whitelist_dir = Some(dir.clone());
                                     }
-                                    if !is_dir {
-                                        ui.add_enabled_ui(self.job.is_none(), |ui| {
-                                            if d::subtle_button(ui, "Quarantine").clicked() {
-                                                self.confirm = Some(Confirm::Isolate(f.clone()));
-                                            }
-                                        });
+                                    if is_threat && d::subtle_button(ui, "Allow")
+                                        .on_hover_text(format!("Whitelist {}", dir.display()))
+                                        .clicked()
+                                    {
+                                        whitelist_dir = Some(dir.clone());
                                     }
-                                    if (f.vt.is_some() || !f.detail.is_empty())
-                                        && d::subtle_button(ui, "Details")
-                                            .on_hover_text("View detailed threat results")
-                                            .clicked()
-                                        {
-                                            self.detail_popup = Some(f.clone());
-                                        }
                                 });
                             });
                             let shown_path =
                                 fit_path_for_width(ui, &f.path, ui.available_width());
                             ui.add(egui::Label::new(&shown_path).truncate())
                                 .on_hover_text(&full_path);
-                            d::note(
-                                ui,
-                                format!(
-                                    "{} · {}{}",
-                                    f.origin,
-                                    when(f.at),
-                                    if f.confirmed { " · Confirmed" } else { "" }
-                                ),
-                            );
-                            if !f.detail.is_empty() {
-                                let shown_detail = fit_detail_for_width(
-                                    ui,
-                                    &f.detail,
-                                    &f.path,
-                                    ui.available_width(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&shown_detail)
-                                            .size(13.)
-                                            .color(ui.visuals().warn_fg_color),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&f.detail);
-                            }
+                            d::note(ui, format!("{} · {}", f.origin, when(f.at)));
                         });
                     }
                 });
                 if clear_all {
+                    self.review_selected.clear();
                     self.clear_findings();
+                } else if dismiss_selected {
+                    let picks: Vec<Finding> = self
+                        .findings
+                        .iter()
+                        .filter(|f| self.review_selected.contains(&f.id()))
+                        .cloned()
+                        .collect();
+                    for f in &picks {
+                        let _ = std::fs::remove_file(
+                            self.root.join("findings").join(format!("{}.json", f.id())),
+                        );
+                    }
+                    self.review_selected.clear();
+                    self.feedback(Ok(format!("Dismissed {} item(s).", picks.len())));
+                    self.refresh();
+                } else if quarantine_selected {
+                    let picks: Vec<Finding> = self
+                        .findings
+                        .iter()
+                        .filter(|f| self.review_selected.contains(&f.id()) && !is_directory_finding(f))
+                        .cloned()
+                        .collect();
+                    let root = self.root.clone();
+                    self.review_selected.clear();
+                    self.task(ctx, "Quarantining", move || {
+                        let mut ok = 0usize;
+                        for f in &picks {
+                            if vault::isolate(&root, f).is_ok() {
+                                ok += 1;
+                            }
+                        }
+                        Ok(format!("Quarantined {ok} file(s)."))
+                    });
                 } else if let Some(dir) = whitelist_dir {
                     self.whitelist_directory(dir);
                 } else if let Some(f) = remove_one {
@@ -2878,6 +3148,18 @@ impl eframe::App for App {
                     }));
                     self.refresh();
                 }
+                Message::HealthChecked(r) => {
+                    self.job = None;
+                    self.progress = None;
+                    match r {
+                        Ok((ok, summary)) => {
+                            self.health_check = Some((ok, summary.clone()));
+                            self.feedback(Ok(summary));
+                        }
+                        Err(e) => self.feedback(Err(e)),
+                    }
+                    self.refresh();
+                }
                 Message::FindingsScanned(r) => {
                     self.job = None;
                     self.progress = None;
@@ -2955,6 +3237,37 @@ impl eframe::App for App {
             } else {
                 None
             };
+        }
+        let (hovering_files, dropped_files) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        if !dropped_files.is_empty() {
+            let paths: Vec<PathBuf> = dropped_files
+                .into_iter()
+                .filter_map(|f| f.path)
+                .collect();
+            if !paths.is_empty() {
+                self.targets = paths;
+                self.scan(ctx, Kind::Custom);
+            }
+        }
+        if hovering_files {
+            egui::Area::new(egui::Id::new("serra_drop_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.panel)
+                        .stroke(egui::Stroke::new(2., palette.accent))
+                        .corner_radius(14)
+                        .inner_margin(egui::Margin::symmetric(28, 20))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Drop files or folders to scan")
+                                    .font(d::bold(18.))
+                                    .color(palette.accent),
+                            );
+                        });
+                });
         }
         ctx.request_repaint_after(Duration::from_millis(400));
         if self.poll.elapsed() >= Duration::from_secs(3) {
@@ -3810,14 +4123,16 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.adblock.stop();
-        if self.config.adblock_mode == AdBlockMode::LocalBlocker {
-            let fallback = if self.config.adblock_adguard_upstream {
-                AdBlockMode::AdGuardDns
-            } else {
-                AdBlockMode::Off
-            };
-            let _ = adblock::apply_windows_dns(fallback, "");
+        if self.adblock.running.load(Ordering::Relaxed) {
+            self.adblock.stop();
+            if self.config.adblock_mode == AdBlockMode::LocalBlocker {
+                let fallback = if self.config.adblock_adguard_upstream {
+                    AdBlockMode::AdGuardDns
+                } else {
+                    AdBlockMode::Off
+                };
+                let _ = adblock::apply_windows_dns(fallback, "");
+            }
         }
     }
 }

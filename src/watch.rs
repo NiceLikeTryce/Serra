@@ -1,4 +1,5 @@
 use crate::{
+    adblock::{self, AdBlockMode, AdBlockState},
     definitions::{self, Update},
     engine::Engine,
     platform,
@@ -338,31 +339,97 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
     let mut folders = Vec::new();
     let mut allowlist: Vec<PathBuf> = Vec::new();
     let mut live_enabled = true;
+    let mut paused = false;
     let mut seen_usb: HashSet<PathBuf> = platform::removable_drives().into_iter().collect();
     let mut last_sched_scan: u64 = store::read(&root.join("scheduled_scan.json")).unwrap_or(0);
     let mut burst_start = Instant::now();
     let mut burst_paths: HashSet<PathBuf> = HashSet::new();
     let mut last_burst_alert: Option<Instant> = None;
+    let init_cfg = Config::load(root).unwrap_or_else(|_| Config::initial());
+    let adblock_state = AdBlockState::new(
+        root,
+        &init_cfg.adblock_custom_block,
+        &init_cfg.adblock_custom_allow,
+        init_cfg.adblock_adguard_upstream,
+    );
+    let adblock_updating = Arc::new(AtomicBool::new(false));
+    let mut last_adblock_rules = (
+        init_cfg.adblock_custom_block.clone(),
+        init_cfg.adblock_custom_allow.clone(),
+        fs::metadata(adblock::blocklist_file(root))
+            .and_then(|m| m.modified())
+            .ok(),
+    );
+    let mut last_adblock_mode = AdBlockMode::Off;
     let started = SystemTime::now();
     let mut sweep_start = started;
     loop {
         if Instant::now() >= next {
             let cfg = Config::load(root)?;
-            live_enabled = cfg.live_monitor;
+            paused = cfg.is_paused();
+            live_enabled = cfg.live_monitor && !paused;
             allowlist = cfg.allowlist.clone();
             if !cfg.auto
                 && !cfg.realtime
                 && !cfg.live_monitor
                 && !cfg.network_monitor
                 && !cfg.usb_guard
+                && cfg.adblock_mode != AdBlockMode::LocalBlocker
                 && cfg.scan_schedule == ScanSchedule::Off
             {
                 stop.store(true, Ordering::Release);
                 live_stop.store(true, Ordering::Release);
                 break;
             }
-            stop.store(!cfg.realtime, Ordering::Release);
-            if cfg.usb_guard {
+            stop.store(!cfg.realtime || paused, Ordering::Release);
+            adblock_state
+                .use_adguard_upstream
+                .store(cfg.adblock_adguard_upstream, Ordering::Relaxed);
+            let current_hosts_mtime = fs::metadata(adblock::blocklist_file(root))
+                .and_then(|m| m.modified())
+                .ok();
+            let rules_sig = (
+                cfg.adblock_custom_block.clone(),
+                cfg.adblock_custom_allow.clone(),
+                current_hosts_mtime,
+            );
+            if rules_sig != last_adblock_rules {
+                adblock_state.reload_rules(
+                    root,
+                    &cfg.adblock_custom_block,
+                    &cfg.adblock_custom_allow,
+                );
+                last_adblock_rules = rules_sig;
+            }
+            if cfg.adblock_mode == AdBlockMode::LocalBlocker {
+                if !adblock_state.running.load(Ordering::Relaxed) {
+                    if let Ok(ip) = adblock_state.start() {
+                        if last_adblock_mode != AdBlockMode::LocalBlocker {
+                            let _ = adblock::apply_windows_dns(AdBlockMode::LocalBlocker, &ip);
+                        }
+                    }
+                }
+                if adblock::blocklist_update_due(root)
+                    && !adblock_updating.swap(true, Ordering::AcqRel)
+                {
+                    let r = root.to_owned();
+                    let busy = adblock_updating.clone();
+                    let st = adblock_state.clone();
+                    let cb = cfg.adblock_custom_block.clone();
+                    let ca = cfg.adblock_custom_allow.clone();
+                    thread::spawn(move || {
+                        if adblock::update_blocklist(&r).is_ok() {
+                            st.reload_rules(&r, &cb, &ca);
+                        }
+                        busy.store(false, Ordering::Release);
+                    });
+                }
+            } else if adblock_state.running.load(Ordering::Relaxed) {
+                adblock_state.stop();
+            }
+            last_adblock_mode = cfg.adblock_mode;
+            adblock_state.save_snapshot(root);
+            if cfg.usb_guard && !paused {
                 let current_usb: HashSet<PathBuf> =
                     platform::removable_drives().into_iter().collect();
                 for drive in current_usb.difference(&seen_usb) {
@@ -380,7 +447,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 }
                 seen_usb = current_usb;
             }
-            if scan_due(&cfg, last_sched_scan, store::now()) {
+            if !paused && scan_due(&cfg, last_sched_scan, store::now()) {
                 last_sched_scan = store::now();
                 let _ = store::save(&root.join("scheduled_scan.json"), &last_sched_scan);
                 let flag = if cfg.scan_schedule_kind.eq_ignore_ascii_case("Complete") {
@@ -479,6 +546,9 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
         }
         let first = events.recv_timeout(Duration::from_millis(200)).ok();
         for (p, new_name) in first.into_iter().chain(events.try_iter().take(256)) {
+            if paused {
+                continue;
+            }
             if !p.starts_with(root) && !store::path_allowed(&allowlist, &p) {
                 if live_enabled {
                     if burst_start.elapsed() > Duration::from_secs(3) {
@@ -580,6 +650,20 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
             pending.remove(&p);
         }
     }
+    if adblock_state.running.load(Ordering::Relaxed) {
+        adblock_state.stop();
+        if let Ok(cfg) = Config::load(root) {
+            if cfg.adblock_mode == AdBlockMode::LocalBlocker {
+                let fallback = if cfg.adblock_adguard_upstream {
+                    AdBlockMode::AdGuardDns
+                } else {
+                    AdBlockMode::Off
+                };
+                let _ = adblock::apply_windows_dns(fallback, "");
+            }
+        }
+    }
+    let _ = fs::remove_file(root.join("adblock_status.json"));
     let _ = fs::remove_file(root.join("monitor.json"));
     crate::tray::close();
     Ok(())
