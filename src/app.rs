@@ -4,7 +4,7 @@ use crate::{
     definitions::{self, Update},
     design::{self as d, Icon},
     engine::{self, Kind},
-    network, platform, startup,
+    exploit_guard, monitor, network, platform, startup,
     store::{self, Appearance, Config, Finding, Health, Report, ScanSchedule, Startup, UpdateSchedule},
     vault::{self, Entry},
 };
@@ -45,6 +45,7 @@ enum ProtectionTab {
     Realtime,
     Network,
     Startup,
+    ExploitGuard,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum FindingsTab {
@@ -139,6 +140,11 @@ pub struct App {
     startup_items: Vec<startup::StartupItem>,
     extensions: Vec<startup::BrowserExtension>,
     startup_loaded: bool,
+    exploit_events: Vec<exploit_guard::ExploitEvent>,
+    exploit_running: std::collections::HashSet<String>,
+    exploit_input: String,
+    exploit_status: String,
+    exploit_loaded: bool,
     notice: String,
     failed: bool,
     poll: Instant,
@@ -430,6 +436,11 @@ impl App {
             startup_items: vec![],
             extensions: vec![],
             startup_loaded: false,
+            exploit_events: vec![],
+            exploit_running: Default::default(),
+            exploit_input: String::new(),
+            exploit_status: String::new(),
+            exploit_loaded: false,
             notice,
             failed: false,
             poll: Instant::now(),
@@ -1406,12 +1417,281 @@ impl App {
                 self.startup_loaded = false;
                 self.protection_tab = ProtectionTab::Startup;
             }
+            if d::segment(
+                ui,
+                "Exploit Guard",
+                self.protection_tab == ProtectionTab::ExploitGuard,
+            ) {
+                self.exploit_loaded = false;
+                self.protection_tab = ProtectionTab::ExploitGuard;
+            }
         });
         ui.add_space(4.);
         match self.protection_tab {
             ProtectionTab::Realtime => self.protection_realtime(ui),
             ProtectionTab::Network => self.protection_network(ui),
             ProtectionTab::Startup => self.protection_startup(ui),
+            ProtectionTab::ExploitGuard => self.protection_exploit_guard(ui),
+        }
+    }
+    fn refresh_exploit_guard(&mut self) {
+        self.exploit_events = exploit_guard::load_events(&self.root);
+        let procs = monitor::running_process_names();
+        self.exploit_running =
+            exploit_guard::running_protected_names(&procs, &self.config.exploit_guard_apps);
+        self.exploit_loaded = true;
+    }
+    fn protection_exploit_guard(&mut self, ui: &mut egui::Ui) {
+        if !self.exploit_loaded {
+            self.refresh_exploit_guard();
+        }
+        let palette = d::Palette::from_visuals(ui.visuals());
+        let mut dirty = false;
+
+        // 1. Minimalist Hero Status & Controls Card
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
+                let active_color = if self.config.exploit_guard {
+                    palette.accent
+                } else {
+                    palette.muted
+                };
+                d::glyph(
+                    ui.painter(),
+                    icon_rect.center(),
+                    22.,
+                    Icon::Shield,
+                    active_color,
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if self.config.exploit_guard {
+                            "Exploit Guard active"
+                        } else {
+                            "Exploit Guard off"
+                        })
+                        .font(d::bold(15.5)),
+                    );
+                    d::note(
+                        ui,
+                        "Watches games and apps from the outside to stop remote code attacks without triggering anti-cheat.",
+                    );
+                });
+            });
+            ui.add_space(6.);
+            d::note(
+                ui,
+                format!(
+                    "{} protected · {} running now · {} blocked",
+                    self.config.exploit_guard_apps.len(),
+                    self.exploit_running.len(),
+                    self.exploit_events.len()
+                ),
+            );
+            ui.add_space(4.);
+            dirty |= ui
+                .checkbox(
+                    &mut self.config.exploit_guard,
+                    "Block shells & scripts launched by protected games and apps",
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.config.exploit_guard_strict_drop,
+                    "Block protected games from running files out of Temp or Downloads",
+                )
+                .changed();
+
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                if d::primary(ui, "Harden with Windows Exploit Protection").clicked() {
+                    match exploit_guard::apply_windows_hardening(&self.config.exploit_guard_apps) {
+                        Ok(n) => {
+                            self.exploit_status = format!(
+                                "Applied safe Windows memory protection to {n} apps."
+                            );
+                        }
+                        Err(e) => {
+                            self.exploit_status = e.to_string();
+                        }
+                    }
+                }
+                if ui.button("Reset hardening").clicked() {
+                    match exploit_guard::reset_windows_hardening(&self.config.exploit_guard_apps) {
+                        Ok(n) => {
+                            self.exploit_status = format!(
+                                "Reset Windows Exploit Protection on {n} apps."
+                            );
+                        }
+                        Err(e) => {
+                            self.exploit_status = e.to_string();
+                        }
+                    }
+                }
+                if ui.button("Refresh").clicked() {
+                    self.refresh_exploit_guard();
+                }
+            });
+            if !self.exploit_status.is_empty() {
+                ui.add_space(3.);
+                d::note(ui, &self.exploit_status);
+            }
+        });
+
+        ui.add_space(6.);
+
+        // 2. Collapsible Protected Games & Apps Card (default collapsed)
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Protected games & apps ({})",
+                    self.config.exploit_guard_apps.len()
+                ))
+                .font(d::bold(15.)),
+            )
+            .id_salt("exploit_guard_apps_v1")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.exploit_input)
+                            .hint_text("Add game or app (e.g. GTA5.exe)")
+                            .desired_width(220.),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Add").clicked() || enter) && !self.exploit_input.trim().is_empty()
+                    {
+                        if let Some(norm) = exploit_guard::normalize_exe_name(&self.exploit_input) {
+                            if !self
+                                .config
+                                .exploit_guard_apps
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&norm))
+                            {
+                                self.config.exploit_guard_apps.push(norm);
+                                dirty = true;
+                            }
+                            self.exploit_input.clear();
+                            self.exploit_loaded = false;
+                        }
+                    }
+                    if ui.button("Pick file").clicked() {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("Programs", &["exe"])
+                            .pick_file()
+                        {
+                            if let Some(norm) =
+                                exploit_guard::normalize_exe_name(&file.to_string_lossy())
+                            {
+                                if !self
+                                    .config
+                                    .exploit_guard_apps
+                                    .iter()
+                                    .any(|a| a.eq_ignore_ascii_case(&norm))
+                                {
+                                    self.config.exploit_guard_apps.push(norm);
+                                    dirty = true;
+                                    self.exploit_loaded = false;
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Restore defaults").clicked() {
+                        self.config.exploit_guard_apps = exploit_guard::default_protected_apps();
+                        dirty = true;
+                        self.exploit_loaded = false;
+                    }
+                });
+                ui.add_space(4.);
+                let mut remove_idx = None;
+                for (i, app_name) in self.config.exploit_guard_apps.iter().enumerate() {
+                    let running = self
+                        .exploit_running
+                        .contains(&app_name.to_ascii_lowercase());
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(app_name).font(d::bold(13.)));
+                        if running {
+                            ui.label(
+                                RichText::new("● Running")
+                                    .size(12.)
+                                    .color(palette.accent),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.config.exploit_guard_apps.remove(i);
+                    dirty = true;
+                    self.exploit_loaded = false;
+                }
+            });
+        });
+
+        ui.add_space(6.);
+
+        // 3. Collapsible Blocked Exploit Attempts Card (default collapsed)
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Blocked exploit attempts ({})",
+                    self.exploit_events.len()
+                ))
+                .font(d::bold(15.)),
+            )
+            .id_salt("exploit_guard_events_v1")
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.exploit_events.is_empty() {
+                    d::note(ui, "No exploit attempts detected.");
+                } else {
+                    if ui.small_button("Clear log").clicked() {
+                        let _ = exploit_guard::clear_events(&self.root);
+                        self.exploit_events.clear();
+                    }
+                    ui.add_space(4.);
+                    for (i, ev) in self.exploit_events.iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} → {}", ev.parent_name, ev.child_name))
+                                    .font(d::bold(13.)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if ev.terminated {
+                                        "Stopped"
+                                    } else {
+                                        "Detected"
+                                    })
+                                    .size(12.)
+                                    .color(palette.accent),
+                                );
+                                d::note(ui, when(ev.at));
+                            });
+                        });
+                        d::note(ui, &ev.reason);
+                    }
+                }
+            });
+        });
+
+        if dirty {
+            self.persist();
         }
     }
     fn protection_realtime(&mut self, ui: &mut egui::Ui) {

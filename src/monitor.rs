@@ -63,7 +63,43 @@ pub(crate) fn process_image(pid: u32) -> Option<PathBuf> {
     }
 }
 
-fn running_processes() -> Vec<(u32, PathBuf)> {
+struct ProcInfo {
+    pid: u32,
+    ppid: u32,
+    name: String,
+    path: Option<PathBuf>,
+}
+
+fn exe_name_from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+pub(crate) fn running_process_names() -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = mem::zeroed();
+        entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID > 4 {
+                    map.insert(entry.th32ProcessID, exe_name_from_wide(&entry.szExeFile));
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+fn running_processes(protected_apps: &[String]) -> Vec<ProcInfo> {
     let mut out = Vec::new();
     let self_pid = std::process::id();
     unsafe {
@@ -77,9 +113,22 @@ fn running_processes() -> Vec<(u32, PathBuf)> {
             loop {
                 let pid = entry.th32ProcessID;
                 if pid > 4 && pid != self_pid {
-                    if let Some(path) = process_image(pid) {
-                        out.push((pid, path));
-                    }
+                    let name = exe_name_from_wide(&entry.szExeFile);
+                    // Anti-cheat safe: never open a handle to a protected game process.
+                    let is_protected = protected_apps
+                        .iter()
+                        .any(|app| app.eq_ignore_ascii_case(&name));
+                    let path = if is_protected {
+                        None
+                    } else {
+                        process_image(pid)
+                    };
+                    out.push(ProcInfo {
+                        pid,
+                        ppid: entry.th32ParentProcessID,
+                        name,
+                        path,
+                    });
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -225,7 +274,11 @@ fn save_and_alert(root: &Path, mut finding: Finding, pid: Option<u32>, counters:
 
 pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
     let self_exe = std::env::current_exe().ok();
-    let mut seen_pids: HashSet<u32> = running_processes().into_iter().map(|(p, _)| p).collect();
+    let initial_cfg = Config::load(&root).unwrap_or_else(|_| Config::initial());
+    let mut seen_pids: HashSet<u32> = running_processes(&initial_cfg.exploit_guard_apps)
+        .into_iter()
+        .map(|p| p.pid)
+        .collect();
     let mut seen_startup = startup_entries();
     let mut clean_cache: HashMap<(PathBuf, u64, SystemTime), ()> = HashMap::new();
     let mut engine: Option<Engine> = None;
@@ -234,30 +287,107 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
     let mut tick: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_secs(2));
+        let Ok(cfg) = Config::load(&root) else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let sleep_ms = if cfg.exploit_guard { 800 } else { 2000 };
+        thread::sleep(Duration::from_millis(sleep_ms));
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(cfg) = Config::load(&root) else {
-            continue;
-        };
-        if !cfg.live_monitor {
+        if !cfg.live_monitor && !cfg.exploit_guard {
             if last_use.elapsed() > Duration::from_secs(60) {
                 engine = None;
             }
             continue;
         }
-        let current_procs = running_processes();
-        let active_pids: HashSet<u32> = current_procs.iter().map(|(p, _)| *p).collect();
+        let current_procs = running_processes(&cfg.exploit_guard_apps);
+        let pid_names: HashMap<u32, String> = current_procs
+            .iter()
+            .map(|p| (p.pid, p.name.clone()))
+            .collect();
+        let active_pids: HashSet<u32> = pid_names.keys().copied().collect();
         seen_pids.retain(|p| active_pids.contains(p));
 
-        let new_procs: Vec<(u32, PathBuf)> = current_procs
+        let new_procs: Vec<ProcInfo> = current_procs
             .into_iter()
-            .filter(|(pid, _)| seen_pids.insert(*pid))
+            .filter(|p| seen_pids.insert(p.pid))
             .collect();
 
+        // Anti-cheat-safe Exploit Guard: stop protected games/apps from spawning shells or temp payloads
+        if cfg.exploit_guard {
+            for proc_info in &new_procs {
+                if let Some(parent_name) = pid_names.get(&proc_info.ppid) {
+                    if let Some(verdict) = crate::exploit_guard::evaluate_spawn(
+                        parent_name,
+                        &proc_info.name,
+                        proc_info.path.as_deref(),
+                        &cfg.exploit_guard_apps,
+                        cfg.exploit_guard_strict_drop,
+                    ) {
+                        let terminated = terminate_pid(proc_info.pid);
+                        if terminated {
+                            counters.blocked.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let child_path_str = proc_info
+                            .path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| proc_info.name.clone());
+                        crate::exploit_guard::record_event(
+                            &root,
+                            crate::exploit_guard::ExploitEvent {
+                                at: store::now(),
+                                parent_name: verdict.parent_name.clone(),
+                                parent_pid: proc_info.ppid,
+                                child_name: proc_info.name.clone(),
+                                child_path: child_path_str.clone(),
+                                reason: verdict.reason.clone(),
+                                terminated,
+                            },
+                        );
+                        let digest = format!(
+                            "{:x}",
+                            Sha256::digest(
+                                format!(
+                                    "exploit:{}:{}:{}",
+                                    verdict.parent_name,
+                                    proc_info.name,
+                                    store::now()
+                                )
+                                .as_bytes()
+                            )
+                        );
+                        let finding = Finding {
+                            path: proc_info
+                                .path
+                                .clone()
+                                .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
+                            digest,
+                            name: format!(
+                                "Exploit Guard blocked {} → {}",
+                                verdict.parent_name, proc_info.name
+                            ),
+                            confirmed: false,
+                            at: store::now(),
+                            origin: "Exploit Guard".into(),
+                            detail: verdict.reason,
+                            vt: None,
+                        };
+                        let _ = finding.save(&root);
+                        tray::alert(terminated);
+                    }
+                }
+            }
+        }
+
+        if !cfg.live_monitor {
+            continue;
+        }
+
         tick = tick.wrapping_add(1);
-        let check_startup = tick.is_multiple_of(3);
+        let check_startup = tick.is_multiple_of(5);
         let mut new_startups = Vec::new();
         if check_startup {
             let now_startup = startup_entries();
@@ -290,10 +420,14 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             }
         }
 
-        for (pid, exe_path) in new_procs {
+        for proc_info in new_procs {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            let pid = proc_info.pid;
+            let Some(exe_path) = proc_info.path else {
+                continue;
+            };
             if exe_path.starts_with(&root)
                 || self_exe.as_ref().is_some_and(|s| s == &exe_path)
                 || cfg.is_allowed(&exe_path)

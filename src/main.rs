@@ -5,6 +5,7 @@ mod context;
 mod definitions;
 mod design;
 mod engine;
+mod exploit_guard;
 mod monitor;
 mod network;
 mod platform;

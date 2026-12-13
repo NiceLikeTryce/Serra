@@ -40,6 +40,12 @@ pub struct Config {
     pub network_monitor: bool,
     #[serde(default = "default_downloads")]
     pub usb_guard: bool,
+    #[serde(default = "default_downloads")]
+    pub exploit_guard: bool,
+    #[serde(default = "default_downloads")]
+    pub exploit_guard_strict_drop: bool,
+    #[serde(default = "crate::exploit_guard::default_protected_apps")]
+    pub exploit_guard_apps: Vec<String>,
     #[serde(default)]
     pub allowlist: Vec<PathBuf>,
     #[serde(default)]
@@ -152,6 +158,9 @@ impl Config {
             live_monitor: true,
             network_monitor: true,
             usb_guard: true,
+            exploit_guard: true,
+            exploit_guard_strict_drop: true,
+            exploit_guard_apps: crate::exploit_guard::default_protected_apps(),
             allowlist: Vec::new(),
             scan_schedule: ScanSchedule::Off,
             scan_schedule_kind: default_scan_kind(),
