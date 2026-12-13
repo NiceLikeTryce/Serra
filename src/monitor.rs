@@ -325,6 +325,8 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
                         proc_info.path.as_deref(),
                         &cfg.exploit_guard_apps,
                         cfg.exploit_guard_strict_drop,
+                        cfg.exploit_guard_whitelist_mode,
+                        &cfg.exploit_guard_allowed_children,
                     ) {
                         let terminated = terminate_pid(proc_info.pid);
                         if terminated {

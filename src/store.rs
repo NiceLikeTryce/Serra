@@ -45,8 +45,12 @@ pub struct Config {
     pub exploit_guard: bool,
     #[serde(default = "default_downloads")]
     pub exploit_guard_strict_drop: bool,
+    #[serde(default = "default_downloads")]
+    pub exploit_guard_whitelist_mode: bool,
     #[serde(default = "crate::exploit_guard::default_protected_apps")]
     pub exploit_guard_apps: Vec<String>,
+    #[serde(default = "crate::exploit_guard::default_allowed_children")]
+    pub exploit_guard_allowed_children: Vec<String>,
     #[serde(default)]
     pub allowlist: Vec<PathBuf>,
     #[serde(default)]
@@ -161,7 +165,9 @@ impl Config {
             usb_guard: true,
             exploit_guard: true,
             exploit_guard_strict_drop: true,
+            exploit_guard_whitelist_mode: true,
             exploit_guard_apps: crate::exploit_guard::default_protected_apps(),
+            exploit_guard_allowed_children: crate::exploit_guard::default_allowed_children(),
             allowlist: Vec::new(),
             scan_schedule: ScanSchedule::Off,
             scan_schedule_kind: default_scan_kind(),

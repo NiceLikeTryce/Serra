@@ -143,6 +143,7 @@ pub struct App {
     exploit_events: Vec<exploit_guard::ExploitEvent>,
     exploit_running: std::collections::HashSet<String>,
     exploit_input: String,
+    exploit_allow_input: String,
     exploit_status: String,
     exploit_loaded: bool,
     notice: String,
@@ -439,6 +440,7 @@ impl App {
             exploit_events: vec![],
             exploit_running: Default::default(),
             exploit_input: String::new(),
+            exploit_allow_input: String::new(),
             exploit_status: String::new(),
             exploit_loaded: false,
             notice,
@@ -1504,6 +1506,12 @@ impl App {
                     "Block protected games from running files out of Temp or Downloads",
                 )
                 .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.config.exploit_guard_whitelist_mode,
+                    "Strict whitelist mode (games can only open approved helpers)",
+                )
+                .changed();
 
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
@@ -1641,7 +1649,100 @@ impl App {
 
         ui.add_space(6.);
 
-        // 3. Collapsible Blocked Exploit Attempts Card (default collapsed)
+        // 3. Collapsible Approved Game Helpers Card (default collapsed)
+        d::card(ui).show(ui, |ui| {
+            d::stretch(ui);
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Approved game helpers ({})",
+                    self.config.exploit_guard_allowed_children.len()
+                ))
+                .font(d::bold(15.)),
+            )
+            .id_salt("exploit_guard_allowed_v1")
+            .default_open(false)
+            .show(ui, |ui| {
+                d::note(
+                    ui,
+                    "Only these helpers can be launched by protected games when Strict whitelist mode is on.",
+                );
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.exploit_allow_input)
+                            .hint_text("Add helper (e.g. BEService_x64.exe)")
+                            .desired_width(220.),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Add").clicked() || enter)
+                        && !self.exploit_allow_input.trim().is_empty()
+                    {
+                        if let Some(norm) =
+                            exploit_guard::normalize_exe_name(&self.exploit_allow_input)
+                        {
+                            if !self
+                                .config
+                                .exploit_guard_allowed_children
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&norm))
+                            {
+                                self.config.exploit_guard_allowed_children.push(norm);
+                                dirty = true;
+                            }
+                            self.exploit_allow_input.clear();
+                        }
+                    }
+                    if ui.button("Pick file").clicked() {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("Programs", &["exe"])
+                            .pick_file()
+                        {
+                            if let Some(norm) =
+                                exploit_guard::normalize_exe_name(&file.to_string_lossy())
+                            {
+                                if !self
+                                    .config
+                                    .exploit_guard_allowed_children
+                                    .iter()
+                                    .any(|a| a.eq_ignore_ascii_case(&norm))
+                                {
+                                    self.config.exploit_guard_allowed_children.push(norm);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Restore defaults").clicked() {
+                        self.config.exploit_guard_allowed_children =
+                            exploit_guard::default_allowed_children();
+                        dirty = true;
+                    }
+                });
+                ui.add_space(4.);
+                let mut remove_allow_idx = None;
+                for (i, helper) in self.config.exploit_guard_allowed_children.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(helper).font(d::bold(13.)));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Remove").clicked() {
+                                remove_allow_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = remove_allow_idx {
+                    self.config.exploit_guard_allowed_children.remove(i);
+                    dirty = true;
+                }
+            });
+        });
+
+        ui.add_space(6.);
+
+        // 4. Collapsible Blocked Exploit Attempts Card (default collapsed)
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
             egui::CollapsingHeader::new(
