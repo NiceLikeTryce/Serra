@@ -14,7 +14,8 @@ pub fn now() -> u64 {
 }
 pub fn read<T: DeserializeOwned>(p: &Path) -> Result<T> {
     let b = fs::read(p).with_context(|| format!("Read {}", p.display()))?;
-    Ok(serde_json::from_slice(&b)?)
+    let body = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b);
+    Ok(serde_json::from_slice(body)?)
 }
 pub fn save<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     let dir = p.parent().context("Missing parent folder")?;
