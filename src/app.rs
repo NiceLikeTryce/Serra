@@ -518,12 +518,17 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.background)
-                    .inner_margin(egui::Margin::symmetric(28, 0)),
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 28,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
                 ui.painter().hline(
-                    (panel_rect.left() - 28.)..=(panel_rect.right() + 28.),
+                    (panel_rect.left() - 18.)..=(panel_rect.right() + 28.),
                     panel_rect.top() + 0.5,
                     egui::Stroke::new(1.0_f32, p.hairline),
                 );
@@ -556,7 +561,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.2").size(11.5).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.3").size(11.5).color(p.muted));
                     });
                 });
             });
