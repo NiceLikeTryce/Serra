@@ -33,9 +33,9 @@ impl Palette {
                 background: C::from_rgb(252, 252, 253),
                 surface: C::from_rgb(245, 245, 248),
                 hover: C::from_rgb(240, 240, 244),
-                text: C::from_rgb(20, 20, 24),
-                muted: C::from_rgb(108, 108, 118),
-                hairline: C::from_rgb(232, 232, 237),
+                text: C::from_rgb(30, 31, 36),
+                muted: C::from_rgb(104, 106, 116),
+                hairline: C::from_rgb(226, 227, 233),
                 accent: C::from_rgb(212, 24, 54),
                 tint: C::from_rgb(255, 236, 240),
                 pressed: C::from_rgb(248, 214, 222),
@@ -69,14 +69,30 @@ const CAPTION_WIDTH: f32 = 40.;
 const CAPTION_RIGHT: f32 = 6.;
 pub const TITLE_CONTROLS: f32 = CAPTION_WIDTH * 3. + CAPTION_RIGHT;
 
-/// Loads the exact embedded Serra angel-wing logo PNG once as an egui texture.
+/// Loads the exact embedded Serra angel-wing logo PNG pre-downsampled with Lanczos3
+/// so edges stay silky smooth on both Light and Dark modes (no GPU downscale aliasing).
 pub fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
     let img = image::load_from_memory(include_bytes!("../assets/serra.png"))
         .ok()?
+        .resize_exact(96, 96, image::imageops::FilterType::Lanczos3)
         .to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture("serra_brand_logo", color, egui::TextureOptions::LINEAR))
+}
+
+pub fn load_logo_small_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../assets/serra.png"))
+        .ok()?
+        .resize_exact(52, 52, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture(
+        "serra_brand_logo_small",
+        color,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 pub fn draw_logo(ui: &mut egui::Ui, logo: Option<&TextureHandle>, size: f32) {
@@ -242,8 +258,12 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(13., 6.);
         s.spacing.interact_size.y = 30.;
         s.text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(13.5));
+            .insert(egui::TextStyle::Body, FontId::proportional(14.));
         s.text_styles.insert(egui::TextStyle::Button, bold(13.));
+    });
+    ctx.tessellation_options_mut(|t| {
+        t.feathering = true;
+        t.feathering_size_in_pixels = 1.0;
     });
 }
 
@@ -274,6 +294,10 @@ pub fn apply(ctx: &egui::Context, mode: Appearance) {
     v.window_corner_radius = 14.into();
     v.menu_corner_radius = 10.into();
     v.window_stroke = Stroke::new(1.0_f32, p.hairline);
+    let control_border = match mode {
+        Appearance::Light => C::from_rgb(206, 208, 216),
+        Appearance::Dark => p.hairline,
+    };
     for (w, fill) in [
         (&mut v.widgets.inactive, p.surface),
         (&mut v.widgets.hovered, p.hover),
@@ -283,8 +307,8 @@ pub fn apply(ctx: &egui::Context, mode: Appearance) {
         w.weak_bg_fill = fill;
         w.bg_fill = fill;
         w.corner_radius = 8.into();
-        w.bg_stroke = Stroke::new(1.0_f32, p.hairline);
-        w.fg_stroke = Stroke::new(1.2_f32, p.text);
+        w.bg_stroke = Stroke::new(1.0_f32, control_border);
+        w.fg_stroke = Stroke::new(1.3_f32, p.text);
         w.expansion = 0.;
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.hairline);
@@ -356,7 +380,7 @@ pub fn top_tab(ui: &mut egui::Ui, label: &str, active: bool, badge: usize) -> bo
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
     let badge_w = if badge > 0 { 22. } else { 0. };
     let w = galley.size().x + 22. + badge_w;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.), egui::Sense::click());
     let text_fg = if active || resp.hovered() { p.text } else { p.muted };
     let text_x = rect.left() + 11.;
     ui.painter().text(
@@ -364,9 +388,9 @@ pub fn top_tab(ui: &mut egui::Ui, label: &str, active: bool, badge: usize) -> bo
         Align2::LEFT_CENTER,
         label,
         if active {
-            bold(13.5)
+            bold(14.)
         } else {
-            FontId::proportional(13.5)
+            FontId::proportional(14.)
         },
         text_fg,
     );

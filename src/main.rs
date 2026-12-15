@@ -141,6 +141,7 @@ fn start() -> Result<()> {
         rgba: img.into_raw(),
     };
     let opts = eframe::NativeOptions {
+        multisampling: 4,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Serra")
             .with_decorations(false)

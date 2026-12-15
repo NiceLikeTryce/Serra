@@ -60,6 +60,7 @@ pub struct App {
     minimize_once: bool,
     corners: platform::WindowCorners,
     logo: Option<TextureHandle>,
+    logo_small: Option<TextureHandle>,
     root: PathBuf,
     config: Config,
     health: Health,
@@ -112,6 +113,7 @@ impl App {
             minimize_once: minimized,
             corners: platform::WindowCorners::default(),
             logo: None,
+            logo_small: None,
             root,
             config,
             health: Health::default(),
@@ -487,26 +489,29 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.background))
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(18.);
-                        if d::top_tab(ui, "Home", self.page == Page::Home, 0) {
-                            self.page = Page::Home;
+                let panel_rect = ui.max_rect();
+                ui.painter().hline(
+                    panel_rect.x_range(),
+                    panel_rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0_f32, p.hairline),
+                );
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(18.);
+                    if d::top_tab(ui, "Home", self.page == Page::Home, 0) {
+                        self.page = Page::Home;
+                    }
+                    if d::top_tab(ui, "Shields", self.page == Page::Shields, 0) {
+                        self.page = Page::Shields;
+                        if !self.startup_loaded {
+                            self.refresh_startup_and_extensions();
                         }
-                        if d::top_tab(ui, "Shields", self.page == Page::Shields, 0) {
-                            self.page = Page::Shields;
-                            if !self.startup_loaded {
-                                self.refresh_startup_and_extensions();
-                            }
-                        }
-                        if d::top_tab(ui, "Scan", self.page == Page::Scan, alerts) {
-                            self.page = Page::Scan;
-                        }
-                        if d::top_tab(ui, "Settings", self.page == Page::Settings, 0) {
-                            self.page = Page::Settings;
-                        }
-                    });
-                    d::hairline(ui, p);
+                    }
+                    if d::top_tab(ui, "Scan", self.page == Page::Scan, alerts) {
+                        self.page = Page::Scan;
+                    }
+                    if d::top_tab(ui, "Settings", self.page == Page::Settings, 0) {
+                        self.page = Page::Settings;
+                    }
                 });
             });
     }
@@ -561,7 +566,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.3").size(11.5).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.4").size(12.).color(p.muted));
                     });
                 });
             });
@@ -1850,6 +1855,9 @@ impl eframe::App for App {
         if self.logo.is_none() {
             self.logo = d::load_logo_texture(ctx);
         }
+        if self.logo_small.is_none() {
+            self.logo_small = d::load_logo_small_texture(ctx);
+        }
         if self.minimize_once {
             self.minimize_once = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1872,7 +1880,7 @@ impl eframe::App for App {
         ));
 
         let p = d::Palette::from_visuals(&ctx.style().visuals);
-        d::title_bar(ctx, p, self.logo.as_ref());
+        d::title_bar(ctx, p, self.logo_small.as_ref());
         self.render_top_nav(ctx, p);
         self.render_footer(ctx, p);
 
