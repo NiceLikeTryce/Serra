@@ -1450,7 +1450,7 @@ impl App {
         let palette = d::Palette::from_visuals(ui.visuals());
         let mut dirty = false;
 
-        // 1. Minimalist Hero Status & Controls Card
+        // 1. Simple Status & Mode Card
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
             ui.horizontal(|ui| {
@@ -1470,110 +1470,125 @@ impl App {
                 );
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(if self.config.exploit_guard {
-                            "Exploit Guard active"
+                        RichText::new(if !self.config.exploit_guard {
+                            "Exploit Guard: Off"
+                        } else if self.config.exploit_guard_whitelist_mode {
+                            "Exploit Guard: Strict Mode"
                         } else {
-                            "Exploit Guard off"
+                            "Exploit Guard: Standard Mode"
                         })
                         .font(d::bold(15.5)),
                     );
                     d::note(
                         ui,
-                        "Watches games and apps from the outside to stop remote code attacks without triggering anti-cheat.",
+                        format!(
+                            "{} programs protected · {} running now · {} blocked",
+                            self.config.exploit_guard_apps.len(),
+                            self.exploit_running.len(),
+                            self.exploit_events.len()
+                        ),
                     );
                 });
             });
-            ui.add_space(6.);
-            d::note(
-                ui,
-                format!(
-                    "{} protected · {} running now · {} blocked",
-                    self.config.exploit_guard_apps.len(),
-                    self.exploit_running.len(),
-                    self.exploit_events.len()
-                ),
-            );
-            ui.add_space(4.);
-            dirty |= ui
-                .checkbox(
-                    &mut self.config.exploit_guard,
-                    "Block shells & scripts launched by protected games and apps",
-                )
-                .changed();
-            dirty |= ui
-                .checkbox(
-                    &mut self.config.exploit_guard_strict_drop,
-                    "Block protected games from running files out of Temp or Downloads",
-                )
-                .changed();
-            dirty |= ui
-                .checkbox(
-                    &mut self.config.exploit_guard_whitelist_mode,
-                    "Strict whitelist mode (games can only open approved helpers)",
-                )
-                .changed();
 
             ui.add_space(6.);
-            ui.horizontal_wrapped(|ui| {
-                if d::primary(ui, "Harden with Windows Exploit Protection").clicked() {
-                    match exploit_guard::apply_windows_hardening(&self.config.exploit_guard_apps) {
-                        Ok(n) => {
-                            self.exploit_status = format!(
-                                "Applied safe Windows memory protection to {n} apps."
-                            );
-                        }
-                        Err(e) => {
-                            self.exploit_status = e.to_string();
-                        }
-                    }
+            let is_off = !self.config.exploit_guard;
+            let is_strict = self.config.exploit_guard && self.config.exploit_guard_whitelist_mode;
+            let is_standard = self.config.exploit_guard && !is_strict;
+            ui.horizontal(|ui| {
+                if d::segment(ui, "Off", is_off) && !is_off {
+                    self.config.exploit_guard = false;
+                    self.config.exploit_guard_whitelist_mode = false;
+                    dirty = true;
                 }
-                if ui.button("Reset hardening").clicked() {
-                    match exploit_guard::reset_windows_hardening(&self.config.exploit_guard_apps) {
-                        Ok(n) => {
-                            self.exploit_status = format!(
-                                "Reset Windows Exploit Protection on {n} apps."
-                            );
-                        }
-                        Err(e) => {
-                            self.exploit_status = e.to_string();
-                        }
-                    }
+                if d::segment(ui, "Standard", is_standard) && !is_standard {
+                    self.config.exploit_guard = true;
+                    self.config.exploit_guard_strict_drop = true;
+                    self.config.exploit_guard_whitelist_mode = false;
+                    dirty = true;
                 }
-                if ui.button("Refresh").clicked() {
-                    self.refresh_exploit_guard();
+                if d::segment(ui, "Strict", is_strict) && !is_strict {
+                    self.config.exploit_guard = true;
+                    self.config.exploit_guard_strict_drop = true;
+                    self.config.exploit_guard_whitelist_mode = true;
+                    dirty = true;
                 }
             });
-            if !self.exploit_status.is_empty() {
-                ui.add_space(3.);
-                d::note(ui, &self.exploit_status);
+
+            ui.add_space(6.);
+            if is_off {
+                d::note(
+                    ui,
+                    "All programs can open Terminal, PowerShell, and scripts normally.",
+                );
+            } else if is_strict {
+                d::note(
+                    ui,
+                    "Blocked for listed apps: Terminal, PowerShell, Command Prompt, scripts, and system tools.",
+                );
+                d::note(
+                    ui,
+                    "Strict rule: Listed games can ONLY open Approved Helpers below. Any app not in the list can still use Terminal and PowerShell normally.",
+                );
+            } else {
+                d::note(
+                    ui,
+                    "Blocked for listed apps: Terminal, PowerShell, Command Prompt, scripts, and system tools (games are also blocked from running Temp/Downloads files).",
+                );
+                d::note(
+                    ui,
+                    "Allowed: Normal launchers, anti-cheat, and any program NOT in the list below can still use Terminal and PowerShell normally.",
+                );
             }
         });
 
         ui.add_space(6.);
 
-        // 2. Collapsible Protected Games & Apps Card (default collapsed)
+        // 2. Protected Programs List (clear per-app permission badges)
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
-            egui::CollapsingHeader::new(
-                RichText::new(format!(
-                    "Protected games & apps ({})",
+            d::heading(
+                ui,
+                &format!(
+                    "Protected programs ({})",
                     self.config.exploit_guard_apps.len()
-                ))
-                .font(d::bold(15.)),
-            )
-            .id_salt("exploit_guard_apps_v1")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.exploit_input)
-                            .hint_text("Add game or app (e.g. GTA5.exe)")
-                            .desired_width(220.),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Add").clicked() || enter) && !self.exploit_input.trim().is_empty()
+                ),
+            );
+            d::note(
+                ui,
+                "Apps in this list are blocked from opening Terminal or PowerShell. Remove an app here if you want it to be allowed.",
+            );
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.exploit_input)
+                        .hint_text("Type app name (e.g. GTA5.exe)")
+                        .desired_width(220.),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Add").clicked() || enter) && !self.exploit_input.trim().is_empty() {
+                    if let Some(norm) = exploit_guard::normalize_exe_name(&self.exploit_input) {
+                        if !self
+                            .config
+                            .exploit_guard_apps
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&norm))
+                        {
+                            self.config.exploit_guard_apps.push(norm);
+                            dirty = true;
+                        }
+                        self.exploit_input.clear();
+                        self.exploit_loaded = false;
+                    }
+                }
+                if ui.button("Browse").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Programs", &["exe"])
+                        .pick_file()
                     {
-                        if let Some(norm) = exploit_guard::normalize_exe_name(&self.exploit_input) {
+                        if let Some(norm) =
+                            exploit_guard::normalize_exe_name(&file.to_string_lossy())
+                        {
                             if !self
                                 .config
                                 .exploit_guard_apps
@@ -1582,123 +1597,90 @@ impl App {
                             {
                                 self.config.exploit_guard_apps.push(norm);
                                 dirty = true;
-                            }
-                            self.exploit_input.clear();
-                            self.exploit_loaded = false;
-                        }
-                    }
-                    if ui.button("Pick file").clicked() {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("Programs", &["exe"])
-                            .pick_file()
-                        {
-                            if let Some(norm) =
-                                exploit_guard::normalize_exe_name(&file.to_string_lossy())
-                            {
-                                if !self
-                                    .config
-                                    .exploit_guard_apps
-                                    .iter()
-                                    .any(|a| a.eq_ignore_ascii_case(&norm))
-                                {
-                                    self.config.exploit_guard_apps.push(norm);
-                                    dirty = true;
-                                    self.exploit_loaded = false;
-                                }
+                                self.exploit_loaded = false;
                             }
                         }
                     }
-                    if ui.button("Restore defaults").clicked() {
-                        self.config.exploit_guard_apps = exploit_guard::default_protected_apps();
-                        dirty = true;
-                        self.exploit_loaded = false;
-                    }
-                });
-                ui.add_space(4.);
-                let mut remove_idx = None;
-                for (i, app_name) in self.config.exploit_guard_apps.iter().enumerate() {
-                    let running = self
-                        .exploit_running
-                        .contains(&app_name.to_ascii_lowercase());
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(app_name).font(d::bold(13.)));
-                        if running {
-                            ui.label(
-                                RichText::new("● Running")
-                                    .size(12.)
-                                    .color(palette.accent),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
-                                remove_idx = Some(i);
-                            }
-                        });
-                    });
-                }
-                if let Some(i) = remove_idx {
-                    self.config.exploit_guard_apps.remove(i);
-                    dirty = true;
-                    self.exploit_loaded = false;
                 }
             });
+            ui.add_space(4.);
+            let mut remove_idx = None;
+            for (i, app_name) in self.config.exploit_guard_apps.iter().enumerate() {
+                let running = self
+                    .exploit_running
+                    .contains(&app_name.to_ascii_lowercase());
+                let browser = exploit_guard::is_browser_app(app_name);
+                if i > 0 {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(app_name).font(d::bold(13.)));
+                    if running {
+                        ui.label(RichText::new("● Running").size(12.).color(palette.accent));
+                    }
+                    let (badge, badge_color) = if !self.config.exploit_guard {
+                        ("Terminal & PowerShell: Allowed (Off)", palette.muted)
+                    } else if browser {
+                        ("Terminal & PowerShell: Blocked", ui.visuals().warn_fg_color)
+                    } else if self.config.exploit_guard_whitelist_mode {
+                        (
+                            "Terminal & PowerShell: Blocked (Helpers only)",
+                            ui.visuals().error_fg_color,
+                        )
+                    } else {
+                        (
+                            "Terminal, PowerShell & Temp: Blocked",
+                            ui.visuals().warn_fg_color,
+                        )
+                    };
+                    ui.label(RichText::new(badge).size(12.).color(badge_color));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Allow / Remove").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove_idx {
+                self.config.exploit_guard_apps.remove(i);
+                dirty = true;
+                self.exploit_loaded = false;
+            }
         });
 
-        ui.add_space(6.);
-
-        // 3. Collapsible Approved Game Helpers Card (default collapsed)
-        d::card(ui).show(ui, |ui| {
-            d::stretch(ui);
-            egui::CollapsingHeader::new(
-                RichText::new(format!(
-                    "Approved game helpers ({})",
-                    self.config.exploit_guard_allowed_children.len()
-                ))
-                .font(d::bold(15.)),
-            )
-            .id_salt("exploit_guard_allowed_v1")
-            .default_open(false)
-            .show(ui, |ui| {
-                d::note(
-                    ui,
-                    "Only these helpers can be launched by protected games when Strict whitelist mode is on.",
-                );
-                ui.add_space(4.);
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.exploit_allow_input)
-                            .hint_text("Add helper (e.g. BEService_x64.exe)")
-                            .desired_width(220.),
+        // 3. Approved Game Helpers (only shown when Strict mode is active)
+        if self.config.exploit_guard && self.config.exploit_guard_whitelist_mode {
+            ui.add_space(6.);
+            d::card(ui).show(ui, |ui| {
+                d::stretch(ui);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "Approved game helpers ({})",
+                        self.config.exploit_guard_allowed_children.len()
+                    ))
+                    .font(d::bold(15.)),
+                )
+                .id_salt("exploit_guard_allowed_v1")
+                .default_open(false)
+                .show(ui, |ui| {
+                    d::note(
+                        ui,
+                        "In Strict mode, protected games are allowed to open ONLY these helpers (launchers & anti-cheat).",
                     );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Add").clicked() || enter)
-                        && !self.exploit_allow_input.trim().is_empty()
-                    {
-                        if let Some(norm) =
-                            exploit_guard::normalize_exe_name(&self.exploit_allow_input)
-                        {
-                            if !self
-                                .config
-                                .exploit_guard_allowed_children
-                                .iter()
-                                .any(|a| a.eq_ignore_ascii_case(&norm))
-                            {
-                                self.config.exploit_guard_allowed_children.push(norm);
-                                dirty = true;
-                            }
-                            self.exploit_allow_input.clear();
-                        }
-                    }
-                    if ui.button("Pick file").clicked() {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .add_filter("Programs", &["exe"])
-                            .pick_file()
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.exploit_allow_input)
+                                .hint_text("Add helper (e.g. BEService_x64.exe)")
+                                .desired_width(220.),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Add").clicked() || enter)
+                            && !self.exploit_allow_input.trim().is_empty()
                         {
                             if let Some(norm) =
-                                exploit_guard::normalize_exe_name(&file.to_string_lossy())
+                                exploit_guard::normalize_exe_name(&self.exploit_allow_input)
                             {
                                 if !self
                                     .config
@@ -1709,45 +1691,47 @@ impl App {
                                     self.config.exploit_guard_allowed_children.push(norm);
                                     dirty = true;
                                 }
+                                self.exploit_allow_input.clear();
                             }
                         }
+                    });
+                    ui.add_space(4.);
+                    let mut remove_allow_idx = None;
+                    for (i, helper) in self
+                        .config
+                        .exploit_guard_allowed_children
+                        .iter()
+                        .enumerate()
+                    {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(helper).font(d::bold(13.)));
+                            ui.label(RichText::new("Allowed").size(12.).color(palette.accent));
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove_allow_idx = Some(i);
+                                }
+                            });
+                        });
                     }
-                    if ui.button("Restore defaults").clicked() {
-                        self.config.exploit_guard_allowed_children =
-                            exploit_guard::default_allowed_children();
+                    if let Some(i) = remove_allow_idx {
+                        self.config.exploit_guard_allowed_children.remove(i);
                         dirty = true;
                     }
                 });
-                ui.add_space(4.);
-                let mut remove_allow_idx = None;
-                for (i, helper) in self.config.exploit_guard_allowed_children.iter().enumerate() {
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(helper).font(d::bold(13.)));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
-                                remove_allow_idx = Some(i);
-                            }
-                        });
-                    });
-                }
-                if let Some(i) = remove_allow_idx {
-                    self.config.exploit_guard_allowed_children.remove(i);
-                    dirty = true;
-                }
             });
-        });
+        }
 
         ui.add_space(6.);
 
-        // 4. Collapsible Blocked Exploit Attempts Card (default collapsed)
+        // 4. Blocked Attempts & Advanced (collapsed by default)
         d::card(ui).show(ui, |ui| {
             d::stretch(ui);
             egui::CollapsingHeader::new(
                 RichText::new(format!(
-                    "Blocked exploit attempts ({})",
+                    "Blocked attempts ({})",
                     self.exploit_events.len()
                 ))
                 .font(d::bold(15.)),
@@ -1756,7 +1740,7 @@ impl App {
             .default_open(false)
             .show(ui, |ui| {
                 if self.exploit_events.is_empty() {
-                    d::note(ui, "No exploit attempts detected.");
+                    d::note(ui, "No blocked attempts yet.");
                 } else {
                     if ui.small_button("Clear log").clicked() {
                         let _ = exploit_guard::clear_events(&self.root);
@@ -1789,6 +1773,54 @@ impl App {
                     }
                 }
             });
+            ui.add_space(4.);
+            egui::CollapsingHeader::new("Advanced options")
+                .id_salt("exploit_guard_advanced_v1")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Apply Windows memory hardening").clicked() {
+                            match exploit_guard::apply_windows_hardening(
+                                &self.config.exploit_guard_apps,
+                            ) {
+                                Ok(n) => {
+                                    self.exploit_status = format!(
+                                        "Applied Windows memory protection to {n} apps."
+                                    );
+                                }
+                                Err(e) => {
+                                    self.exploit_status = e.to_string();
+                                }
+                            }
+                        }
+                        if ui.button("Reset hardening").clicked() {
+                            match exploit_guard::reset_windows_hardening(
+                                &self.config.exploit_guard_apps,
+                            ) {
+                                Ok(n) => {
+                                    self.exploit_status = format!(
+                                        "Reset Windows memory protection on {n} apps."
+                                    );
+                                }
+                                Err(e) => {
+                                    self.exploit_status = e.to_string();
+                                }
+                            }
+                        }
+                        if ui.button("Restore default lists").clicked() {
+                            self.config.exploit_guard_apps =
+                                exploit_guard::default_protected_apps();
+                            self.config.exploit_guard_allowed_children =
+                                exploit_guard::default_allowed_children();
+                            dirty = true;
+                            self.exploit_loaded = false;
+                        }
+                    });
+                    if !self.exploit_status.is_empty() {
+                        ui.add_space(3.);
+                        d::note(ui, &self.exploit_status);
+                    }
+                });
         });
 
         if dirty {
