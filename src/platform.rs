@@ -226,7 +226,7 @@ impl WindowCorners {
             UI::{Shell::SetWindowSubclass, WindowsAndMessaging::*},
         };
         unsafe {
-            let window = FindWindowW(ptr::null(), wide("Serra Beta").as_ptr());
+            let window = FindWindowW(ptr::null(), wide("Serra").as_ptr());
             let mut owner = 0;
             if window.is_null()
                 || GetWindowThreadProcessId(window, &mut owner) == 0

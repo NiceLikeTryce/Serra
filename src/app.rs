@@ -526,7 +526,7 @@ impl App {
                 ui.with_layout(egui::Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(4.);
                     let live_txt = if self.config.is_paused() {
-                        "Paused"
+                        "Guard paused"
                     } else if self.monitor_live {
                         "Live guard on"
                     } else {
@@ -536,7 +536,7 @@ impl App {
                         d::status_dot(ui, self.monitor_live && !self.config.is_paused());
                         ui.label(RichText::new(live_txt).size(12.).color(p.muted));
                     });
-                    ui.label(RichText::new("Serra Beta 1.0").size(11.5).color(p.muted));
+                    ui.label(RichText::new("Serra 1.0").size(11.5).color(p.muted));
                 });
 
                 let rect = ui.max_rect();
@@ -1154,7 +1154,7 @@ impl App {
             );
             ui.add_space(8.);
             let acct_msg = if self.audit.is_admin {
-                "Serra Beta is currently running with Administrator rights, so system locks apply immediately."
+                "Serra is currently running with Administrator rights, so system locks apply immediately."
             } else {
                 "Tip: Keeping Windows admin approval set to Always Ask protects your PC even when you sign in on an admin account."
             };

@@ -1001,7 +1001,7 @@ pub fn revert_fix_direct(id: CheckId) -> Result<String> {
     }
 }
 
-/// Launches the current Serra Beta executable elevated via Windows UAC to apply admin-level fixes.
+/// Launches the current Serra executable elevated via Windows UAC to apply admin-level fixes.
 fn run_elevated_cli(arg: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let exe_escaped = exe.display().to_string().replace('\'', "''");
@@ -1180,7 +1180,7 @@ pub fn parse_winget_upgrades(output: &str) -> Vec<OutdatedApp> {
     apps
 }
 
-/// Known credential-dumping and shadow-copy-destroying executables watched by Serra Beta's
+/// Known credential-dumping and shadow-copy-destroying executables watched by Serra's
 /// live Credential & Ransomware Shield.
 pub const DANGEROUS_TOOL_NAMES: &[&str] = &[
     "mimikatz.exe",

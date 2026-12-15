@@ -348,7 +348,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
                         origin: "Password Shield".into(),
                         detail: if terminated {
                             format!(
-                                "Serra Beta stopped {} before it could read saved logins or passwords.",
+                                "Serra stopped {} before it could read saved logins or passwords.",
                                 proc_info.name
                             )
                         } else {

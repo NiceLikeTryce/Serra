@@ -97,7 +97,7 @@ fn start() -> Result<()> {
             return Ok(());
         }
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let title: Vec<_> = "Serra Beta\0".encode_utf16().collect();
+        let title: Vec<_> = "Serra\0".encode_utf16().collect();
         unsafe {
             let h = FindWindowW(std::ptr::null(), title.as_ptr());
             if !h.is_null() {
@@ -142,7 +142,7 @@ fn start() -> Result<()> {
     };
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Serra Beta")
+            .with_title("Serra")
             .with_decorations(false)
             .with_drag_and_drop(true)
             .with_icon(icon)
@@ -151,7 +151,7 @@ fn start() -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Serra Beta",
+        "Serra",
         opts,
         Box::new(move |cc| {
             design::install(&cc.egui_ctx);
@@ -165,7 +165,7 @@ fn main() {
     if let Err(e) = start() {
         if std::env::args_os().len() == 1 {
             rfd::MessageDialog::new()
-                .set_title("Serra Beta")
+                .set_title("Serra")
                 .set_description(format!("{e:#}"))
                 .show();
         } else {

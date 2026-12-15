@@ -86,18 +86,6 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
                 bold(16.),
                 palette.text,
             );
-            let beta_pill = Rect::from_min_size(
-                pos2(brand.right() + 60., center - 9.),
-                vec2(40., 18.),
-            );
-            painter.rect_filled(beta_pill, 6., palette.tint);
-            painter.text(
-                beta_pill.center(),
-                Align2::CENTER_CENTER,
-                "BETA",
-                bold(10.),
-                palette.accent,
-            );
             painter.hline(
                 rect.x_range(),
                 rect.bottom() - 0.5,
