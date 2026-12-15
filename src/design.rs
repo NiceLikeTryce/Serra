@@ -30,12 +30,12 @@ impl Palette {
     fn for_mode(mode: Appearance) -> Self {
         match mode {
             Appearance::Light => Self {
-                background: C::from_rgb(252, 252, 253),
-                surface: C::from_rgb(245, 245, 248),
-                hover: C::from_rgb(240, 240, 244),
-                text: C::from_rgb(30, 31, 36),
-                muted: C::from_rgb(104, 106, 116),
-                hairline: C::from_rgb(226, 227, 233),
+                background: C::from_rgb(249, 249, 251),
+                surface: C::from_rgb(242, 243, 247),
+                hover: C::from_rgb(235, 236, 242),
+                text: C::from_rgb(44, 46, 54),
+                muted: C::from_rgb(108, 112, 124),
+                hairline: C::from_rgb(225, 227, 234),
                 accent: C::from_rgb(212, 24, 54),
                 tint: C::from_rgb(255, 236, 240),
                 pressed: C::from_rgb(248, 214, 222),
@@ -70,11 +70,12 @@ const CAPTION_RIGHT: f32 = 6.;
 pub const TITLE_CONTROLS: f32 = CAPTION_WIDTH * 3. + CAPTION_RIGHT;
 
 /// Loads the exact embedded Serra angel-wing logo PNG pre-downsampled with Lanczos3
-/// so edges stay silky smooth on both Light and Dark modes (no GPU downscale aliasing).
+/// directly to the exact physical pixel size for 1:1 razor-smooth edges (zero GPU downscale aliasing).
 pub fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let px = (46.0 * ctx.pixels_per_point()).round().max(46.0) as u32;
     let img = image::load_from_memory(include_bytes!("../assets/serra.png"))
         .ok()?
-        .resize_exact(96, 96, image::imageops::FilterType::Lanczos3)
+        .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
         .to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
@@ -82,9 +83,10 @@ pub fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
 }
 
 pub fn load_logo_small_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let px = (26.0 * ctx.pixels_per_point()).round().max(26.0) as u32;
     let img = image::load_from_memory(include_bytes!("../assets/serra.png"))
         .ok()?
-        .resize_exact(52, 52, image::imageops::FilterType::Lanczos3)
+        .resize_exact(px, px, image::imageops::FilterType::Lanczos3)
         .to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
@@ -233,23 +235,20 @@ pub fn bold(n: f32) -> FontId {
 
 pub fn install(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
-    for (n, b) in [
-        (
-            "Inter",
-            include_bytes!("../assets/Inter-Text.ttf").as_slice(),
-        ),
-        (
-            "Inter Medium",
-            include_bytes!("../assets/Inter-Semibold.ttf").as_slice(),
-        ),
-    ] {
-        f.font_data
-            .insert(n.into(), egui::FontData::from_static(b).into());
-    }
+    let regular = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
+        .map(egui::FontData::from_owned)
+        .unwrap_or_else(|_| egui::FontData::from_static(include_bytes!("../assets/Inter-Text.ttf")));
+    let semibold = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
+        .map(egui::FontData::from_owned)
+        .unwrap_or_else(|_| {
+            egui::FontData::from_static(include_bytes!("../assets/Inter-Semibold.ttf"))
+        });
+    f.font_data.insert("UiRegular".into(), regular.into());
+    f.font_data.insert("UiMedium".into(), semibold.into());
     let a = f.families.get_mut(&egui::FontFamily::Proportional).unwrap();
-    a.insert(0, "Inter".into());
+    a.insert(0, "UiRegular".into());
     let mut b = a.clone();
-    b.insert(0, "Inter Medium".into());
+    b.insert(0, "UiMedium".into());
     f.families
         .insert(egui::FontFamily::Name("Strong".into()), b);
     ctx.set_fonts(f);

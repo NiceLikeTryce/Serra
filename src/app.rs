@@ -566,7 +566,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.4").size(12.).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.5").size(12.).color(p.muted));
                     });
                 });
             });
