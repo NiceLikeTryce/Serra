@@ -513,13 +513,21 @@ impl App {
 
     fn render_footer(&mut self, ctx: &egui::Context, p: d::Palette) {
         egui::TopBottomPanel::bottom("footer")
-            .exact_height(30.)
+            .exact_height(36.)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.background))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.background)
+                    .inner_margin(egui::Margin::symmetric(28, 0)),
+            )
             .show(ctx, |ui| {
-                d::hairline(ui, p);
-                ui.horizontal(|ui| {
-                    ui.add_space(18.);
+                let panel_rect = ui.max_rect();
+                ui.painter().hline(
+                    (panel_rect.left() - 28.)..=(panel_rect.right() + 28.),
+                    panel_rect.top() + 0.5,
+                    egui::Stroke::new(1.0_f32, p.hairline),
+                );
+                ui.horizontal_centered(|ui| {
                     let active = self.monitor_live && !self.config.is_paused();
                     d::status_dot(ui, active);
                     let status_label = if self.config.is_paused() {
@@ -548,8 +556,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(18.);
-                        ui.label(RichText::new("Serra 1.1.1").size(11.5).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.2").size(11.5).color(p.muted));
                     });
                 });
             });
