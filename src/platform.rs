@@ -216,6 +216,7 @@ impl Drop for Instance {
 #[derive(Default)]
 pub struct WindowCorners {
     hit_test_scale: Option<usize>,
+    icon_applied: bool,
     last: Option<(i32, i32, i32, bool)>,
 }
 impl WindowCorners {
@@ -223,6 +224,7 @@ impl WindowCorners {
         use windows_sys::Win32::{
             Foundation::RECT,
             Graphics::Gdi::*,
+            System::LibraryLoader::GetModuleHandleW,
             UI::{Shell::SetWindowSubclass, WindowsAndMessaging::*},
         };
         unsafe {
@@ -234,6 +236,23 @@ impl WindowCorners {
                 || IsIconic(window) != 0
             {
                 return;
+            }
+            if !self.icon_applied {
+                let instance = GetModuleHandleW(ptr::null());
+                let res_id = ptr::dangling::<u16>();
+                let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+                let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+                let lg_w = GetSystemMetrics(SM_CXICON).max(32);
+                let lg_h = GetSystemMetrics(SM_CYICON).max(32);
+                let small = LoadImageW(instance, res_id, IMAGE_ICON, sm_w, sm_h, LR_DEFAULTCOLOR);
+                let big = LoadImageW(instance, res_id, IMAGE_ICON, lg_w, lg_h, LR_DEFAULTCOLOR);
+                if !small.is_null() {
+                    SendMessageW(window, WM_SETICON, ICON_SMALL as usize, small as isize);
+                }
+                if !big.is_null() {
+                    SendMessageW(window, WM_SETICON, ICON_BIG as usize, big as isize);
+                }
+                self.icon_applied = true;
             }
             let scale_bits = scale.to_bits() as usize;
             if self.hit_test_scale != Some(scale_bits)

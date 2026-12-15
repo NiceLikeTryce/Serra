@@ -1,13 +1,14 @@
 use crate::store::Appearance;
-use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32 as C, FontId, Rect, RichText, Stroke, TextureHandle, Vec2};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub background: C,
-    pub panel: C,
+    pub surface: C,
+    pub hover: C,
     pub text: C,
     pub muted: C,
-    pub border: C,
+    pub hairline: C,
     pub accent: C,
     pub tint: C,
     pub pressed: C,
@@ -16,6 +17,7 @@ pub struct Palette {
     pub safe: C,
     pub safe_bg: C,
 }
+
 impl Palette {
     pub fn from_visuals(visuals: &egui::Visuals) -> Self {
         Self::for_mode(if visuals.dark_mode {
@@ -24,72 +26,96 @@ impl Palette {
             Appearance::Light
         })
     }
+
     fn for_mode(mode: Appearance) -> Self {
         match mode {
             Appearance::Light => Self {
-                background: C::WHITE,
-                panel: C::WHITE,
-                text: C::from_rgb(26, 24, 28),
-                muted: C::from_rgb(95, 88, 96),
-                border: C::from_rgb(226, 222, 226),
-                accent: C::from_rgb(178, 28, 52),
-                tint: C::from_rgb(255, 232, 236),
-                pressed: C::from_rgb(249, 211, 219),
-                warning: C::from_rgb(154, 72, 18),
-                warning_bg: C::from_rgb(255, 243, 232),
-                safe: C::from_rgb(22, 128, 72),
+                background: C::from_rgb(252, 252, 253),
+                surface: C::from_rgb(245, 245, 248),
+                hover: C::from_rgb(240, 240, 244),
+                text: C::from_rgb(20, 20, 24),
+                muted: C::from_rgb(108, 108, 118),
+                hairline: C::from_rgb(232, 232, 237),
+                accent: C::from_rgb(212, 24, 54),
+                tint: C::from_rgb(255, 236, 240),
+                pressed: C::from_rgb(248, 214, 222),
+                warning: C::from_rgb(168, 84, 18),
+                warning_bg: C::from_rgb(255, 244, 232),
+                safe: C::from_rgb(20, 134, 74),
                 safe_bg: C::from_rgb(232, 249, 239),
             },
             Appearance::Dark => Self {
-                background: C::from_rgb(11, 11, 13),
-                panel: C::from_rgb(19, 19, 22),
-                text: C::from_rgb(245, 244, 247),
-                muted: C::from_rgb(158, 155, 165),
-                border: C::from_rgb(42, 40, 46),
-                accent: C::from_rgb(255, 108, 126),
-                tint: C::from_rgb(46, 22, 30),
-                pressed: C::from_rgb(68, 29, 39),
-                warning: C::from_rgb(255, 184, 116),
-                warning_bg: C::from_rgb(52, 33, 19),
-                safe: C::from_rgb(82, 214, 138),
-                safe_bg: C::from_rgb(20, 46, 33),
+                background: C::from_rgb(12, 12, 14),
+                surface: C::from_rgb(18, 18, 21),
+                hover: C::from_rgb(25, 25, 29),
+                text: C::from_rgb(244, 244, 247),
+                muted: C::from_rgb(142, 142, 152),
+                hairline: C::from_rgb(34, 34, 40),
+                accent: C::from_rgb(255, 64, 92),
+                tint: C::from_rgb(44, 19, 26),
+                pressed: C::from_rgb(66, 26, 36),
+                warning: C::from_rgb(248, 178, 102),
+                warning_bg: C::from_rgb(46, 30, 17),
+                safe: C::from_rgb(76, 212, 134),
+                safe_bg: C::from_rgb(18, 42, 29),
             },
         }
     }
 }
-pub const ACTION: C = C::from_rgb(184, 31, 55);
-const BRAND_RED: C = C::from_rgb(255, 40, 64);
-pub const TITLE_HEIGHT: f32 = 46.;
+
+pub const ACTION: C = C::from_rgb(220, 26, 56);
+pub const TITLE_HEIGHT: f32 = 44.;
 const CAPTION_WIDTH: f32 = 40.;
-const CAPTION_RIGHT: f32 = 7.;
+const CAPTION_RIGHT: f32 = 6.;
 pub const TITLE_CONTROLS: f32 = CAPTION_WIDTH * 3. + CAPTION_RIGHT;
 
-pub fn title_bar(ctx: &egui::Context, palette: Palette) {
+/// Loads the exact embedded Serra angel-wing logo PNG once as an egui texture.
+pub fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../assets/serra.png"))
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture("serra_brand_logo", color, egui::TextureOptions::LINEAR))
+}
+
+pub fn draw_logo(ui: &mut egui::Ui, logo: Option<&TextureHandle>, size: f32) {
+    if let Some(tex) = logo {
+        ui.add(egui::Image::from_texture((tex.id(), Vec2::splat(size))));
+    }
+}
+
+pub fn title_bar(ctx: &egui::Context, palette: Palette, logo: Option<&TextureHandle>) {
     use egui::{pos2, vec2, ViewportCommand};
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     egui::TopBottomPanel::top("window_title")
         .exact_height(TITLE_HEIGHT)
-        .frame(egui::Frame::new().fill(palette.panel))
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(palette.background))
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(
                 vec2(ui.available_width(), TITLE_HEIGHT),
                 egui::Sense::hover(),
             );
             let center = rect.center().y;
-            let brand = Rect::from_center_size(pos2(rect.left() + 30., center), vec2(32., 32.));
             let painter = ui.painter();
-            glyph(painter, brand.center(), 30., Icon::Shield, BRAND_RED);
+
+            // Exact same full-bleed Serra angel-wing logo as taskbar, tray, and shortcuts
+            let logo_rect = Rect::from_center_size(pos2(rect.left() + 28., center), vec2(26., 26.));
+            if let Some(tex) = logo {
+                painter.image(
+                    tex.id(),
+                    logo_rect,
+                    Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                    C::WHITE,
+                );
+            }
             painter.text(
-                pos2(brand.right() + 9., center),
+                pos2(logo_rect.right() + 9., center),
                 Align2::LEFT_CENTER,
                 "Serra",
-                bold(16.),
+                bold(15.5),
                 palette.text,
-            );
-            painter.hline(
-                rect.x_range(),
-                rect.bottom() - 0.5,
-                Stroke::new(1.0_f32, palette.border),
             );
 
             let controls = [
@@ -106,7 +132,7 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
             ];
             for (index, (label, command)) in controls.into_iter().enumerate() {
                 let x = rect.right() - CAPTION_RIGHT - (3 - index) as f32 * CAPTION_WIDTH;
-                let bounds = Rect::from_min_size(pos2(x + 2., center - 15.), vec2(36., 30.));
+                let bounds = Rect::from_min_size(pos2(x + 2., center - 14.), vec2(36., 28.));
                 let response = ui.interact(bounds, ui.id().with(index), egui::Sense::click());
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
@@ -114,19 +140,19 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
                 let close = index == 2;
                 let hover = response.hovered() || response.has_focus();
                 if hover {
-                    painter.rect_filled(bounds, 7., if close { ACTION } else { palette.tint });
+                    painter.rect_filled(bounds, 7., if close { ACTION } else { palette.hover });
                 }
                 let ink = if close && hover {
                     C::WHITE
                 } else {
-                    palette.text
+                    palette.muted
                 };
                 let stroke = Stroke::new(1.25_f32, ink);
                 let at = bounds.center();
-                let tile = |at| Rect::from_center_size(at, vec2(10., 10.));
+                let tile = |at| Rect::from_center_size(at, vec2(9.5, 9.5));
                 match index {
                     0 => {
-                        painter.line_segment([at - vec2(5., 0.), at + vec2(5., 0.)], stroke);
+                        painter.line_segment([at - vec2(4.5, 0.), at + vec2(4.5, 0.)], stroke);
                     }
                     1 => {
                         if maximized {
@@ -139,7 +165,11 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
                             painter.rect_filled(
                                 tile(at + vec2(-1.5, 1.5)),
                                 1.,
-                                if hover { palette.tint } else { palette.panel },
+                                if hover {
+                                    palette.hover
+                                } else {
+                                    palette.background
+                                },
                             );
                             painter.rect_stroke(
                                 tile(at + vec2(-1.5, 1.5)),
@@ -152,8 +182,8 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
                         }
                     }
                     _ => {
-                        for dy in [-4.5, 4.5] {
-                            let delta = vec2(4.5, dy);
+                        for dy in [-4.2, 4.2] {
+                            let delta = vec2(4.2, dy);
                             painter.line_segment([at - delta, at + delta], stroke);
                         }
                     }
@@ -175,14 +205,16 @@ pub fn window_outline(ctx: &egui::Context, palette: Palette) {
         painter.rect_stroke(
             ctx.screen_rect(),
             12.,
-            Stroke::new(pixel, palette.border),
+            Stroke::new(pixel, palette.hairline),
             egui::StrokeKind::Inside,
         );
     }
 }
+
 pub fn bold(n: f32) -> FontId {
     FontId::new(n, egui::FontFamily::Name("Strong".into()))
 }
+
 pub fn install(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
     for (n, b) in [
@@ -206,14 +238,15 @@ pub fn install(ctx: &egui::Context) {
         .insert(egui::FontFamily::Name("Strong".into()), b);
     ctx.set_fonts(f);
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8., 7.);
-        s.spacing.button_padding = egui::vec2(14., 7.);
-        s.spacing.interact_size.y = 32.;
+        s.spacing.item_spacing = egui::vec2(8., 6.);
+        s.spacing.button_padding = egui::vec2(13., 6.);
+        s.spacing.interact_size.y = 30.;
         s.text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(14.));
+            .insert(egui::TextStyle::Body, FontId::proportional(13.5));
         s.text_styles.insert(egui::TextStyle::Button, bold(13.));
     });
 }
+
 pub fn apply(ctx: &egui::Context, mode: Appearance) {
     let p = Palette::for_mode(mode);
     let (theme, native, mut v) = match mode {
@@ -229,275 +262,158 @@ pub fn apply(ctx: &egui::Context, mode: Appearance) {
         ),
     };
     v.panel_fill = p.background;
-    v.window_fill = p.panel;
+    v.window_fill = p.surface;
     v.extreme_bg_color = p.background;
-    v.faint_bg_color = p.tint;
+    v.faint_bg_color = p.surface;
     v.override_text_color = Some(p.text);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.accent;
     v.selection.bg_fill = p.tint;
     v.selection.stroke = Stroke::new(1.0_f32, p.accent);
-    v.window_corner_radius = 16.into();
-    v.menu_corner_radius = 12.into();
-    v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.window_corner_radius = 14.into();
+    v.menu_corner_radius = 10.into();
+    v.window_stroke = Stroke::new(1.0_f32, p.hairline);
     for (w, fill) in [
-        (&mut v.widgets.inactive, p.panel),
-        (&mut v.widgets.hovered, p.tint),
+        (&mut v.widgets.inactive, p.surface),
+        (&mut v.widgets.hovered, p.hover),
         (&mut v.widgets.active, p.pressed),
-        (&mut v.widgets.open, p.tint),
+        (&mut v.widgets.open, p.hover),
     ] {
         w.weak_bg_fill = fill;
         w.bg_fill = fill;
-        w.corner_radius = 9.into();
-        w.bg_stroke = Stroke::new(1.0_f32, p.border);
-        w.fg_stroke = Stroke::new(1.3_f32, p.text);
+        w.corner_radius = 8.into();
+        w.bg_stroke = Stroke::new(1.0_f32, p.hairline);
+        w.fg_stroke = Stroke::new(1.2_f32, p.text);
         w.expansion = 0.;
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.hairline);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.muted);
     ctx.set_theme(theme);
     ctx.set_visuals(v);
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(native));
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Icon {
-    Shield,
-    Home,
-    Scan,
-    Network,
-    Startup,
-    Update,
-    Vault,
-    Clock,
-    Settings,
+pub fn hairline(ui: &mut egui::Ui, p: Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.hairline));
 }
-pub fn glyph(p: &egui::Painter, at: egui::Pos2, size: f32, icon: Icon, c: C) {
-    let pt = |x: f32, y: f32| at + egui::vec2(x - 12., y - 12.) * (size / 24.);
-    let st = Stroke::new((size / 15.).clamp(1.4, 4.), c);
-    let path = |points: &[(f32, f32)]| {
-        p.add(egui::Shape::line(
-            points.iter().map(|&(x, y)| pt(x, y)).collect(),
-            st,
-        ));
-    };
-    match icon {
-        Icon::Shield => {
-            let shield_pts: Vec<egui::Pos2> = [
-                (12., 2.),
-                (20.5, 5.5),
-                (20.1, 12.),
-                (18.6, 16.),
-                (15.6, 19.5),
-                (12., 22.),
-                (8.4, 19.5),
-                (5.4, 16.),
-                (3.9, 12.),
-                (3.5, 5.5),
-            ]
-            .iter()
-            .map(|&(x, y)| pt(x, y))
-            .collect();
-            p.add(egui::Shape::convex_polygon(shield_pts, c, Stroke::NONE));
-            let wst = Stroke::new((size / 14.).clamp(1.3, 3.6), C::WHITE);
-            let wpath = |points: &[(f32, f32)]| {
-                p.add(egui::Shape::line(
-                    points.iter().map(|&(x, y)| pt(x, y)).collect(),
-                    wst,
-                ));
-            };
-            // White angel wing inside the filled shield
-            wpath(&[
-                (8.2, 15.6),
-                (8.4, 12.2),
-                (10.6, 9.2),
-                (15.8, 7.6),
-                (14.2, 10.6),
-                (11.4, 11.4),
-            ]);
-            wpath(&[(11.4, 11.4), (15.0, 12.0), (13.0, 14.0), (10.2, 14.0)]);
-            wpath(&[(10.2, 14.0), (13.2, 15.2), (10.6, 16.4), (8.2, 15.6)]);
-        }
-        Icon::Home => {
-            for (x, y) in [(3., 3.), (13., 3.), (3., 13.), (13., 13.)] {
-                p.rect_stroke(
-                    Rect::from_two_pos(pt(x, y), pt(x + 7., y + 7.)),
-                    1.4,
-                    st,
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        Icon::Network => {
-            p.circle_stroke(pt(12., 12.), size * 0.38, st);
-            path(&[(3., 12.), (21., 12.)]);
-            path(&[(12., 3.), (12., 21.)]);
-            path(&[(12., 3.), (16., 12.), (12., 21.)]);
-            path(&[(12., 3.), (8., 12.), (12., 21.)]);
-        }
-        Icon::Startup => {
-            path(&[(13.5, 2.5), (6.5, 13.), (12., 13.), (10.5, 21.5), (17.5, 11.), (12., 11.), (13.5, 2.5)]);
-        }
-        Icon::Scan => {
-            for (x, y, sx, sy) in [
-                (3., 3., 1., 1.),
-                (21., 3., -1., 1.),
-                (3., 21., 1., -1.),
-                (21., 21., -1., -1.),
-            ] {
-                path(&[(x + 5. * sx, y), (x, y), (x, y + 5. * sy)]);
-            }
-            path(&[(6., 12.), (18., 12.)]);
-        }
-        Icon::Update => {
-            path(&[(20., 9.), (16., 4.5), (11., 4.), (6.5, 6.), (4., 10.)]);
-            path(&[(20., 3.), (20., 9.5), (14., 9.5)]);
-            path(&[(4., 15.), (8., 19.5), (13., 20.), (17.5, 18.), (20., 14.)]);
-            path(&[(4., 21.), (4., 14.5), (10., 14.5)]);
-        }
-        Icon::Vault => {
-            p.rect_stroke(
-                Rect::from_two_pos(pt(3., 4.), pt(21., 20.)),
-                3.,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            p.circle_stroke(pt(12., 12.), size * 0.14, st);
-            path(&[(17., 10.), (17., 14.)]);
-        }
-        Icon::Clock => {
-            p.circle_stroke(at, size * 0.39, st);
-            path(&[(12., 6.), (12., 12.), (16., 15.)]);
-        }
-        Icon::Settings => {
-            for (y, x) in [(7., 9.), (17., 15.)] {
-                path(&[(3., y), (x - 3., y)]);
-                path(&[(x + 3., y), (21., y)]);
-                p.circle_stroke(pt(x, y), size * 0.12, st);
-            }
-        }
-    }
-}
-pub fn card(ui: &egui::Ui) -> egui::Frame {
-    let p = Palette::from_visuals(ui.visuals());
-    egui::Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(14)
-        .inner_margin(16)
-}
-pub fn stretch(ui: &mut egui::Ui) {
-    ui.set_min_width(ui.available_width().max(0.));
-}
-pub fn heading(ui: &mut egui::Ui, s: &str) {
-    ui.label(RichText::new(s).font(bold(17.)));
-}
+
 pub fn note(ui: &mut egui::Ui, s: impl Into<String>) {
     ui.label(
         RichText::new(s.into())
-            .size(13.)
+            .size(12.5)
             .color(Palette::from_visuals(ui.visuals()).muted),
     );
 }
+
 pub fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
     ui.add(primary_button(s))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
 pub fn primary_button(s: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(s).font(bold(13.5)).color(C::WHITE))
+    egui::Button::new(RichText::new(s).font(bold(13.)).color(C::WHITE))
         .fill(ACTION)
         .stroke(Stroke::NONE)
-        .corner_radius(9)
-        .min_size(egui::vec2(0., 34.))
+        .corner_radius(8)
+        .min_size(egui::vec2(0., 32.))
 }
+
 pub fn subtle_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let p = Palette::from_visuals(ui.visuals());
     let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(p.text))
-        .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.hairline))
         .corner_radius(8)
         .min_size(egui::vec2(0., 28.));
     ui.add(btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
 pub fn ghost_button(ui: &mut egui::Ui, label: &str, destructive: bool) -> egui::Response {
     let p = Palette::from_visuals(ui.visuals());
     let color = if destructive { p.accent } else { p.muted };
     let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(color))
         .fill(C::TRANSPARENT)
         .stroke(Stroke::NONE)
-        .corner_radius(8)
-        .min_size(egui::vec2(0., 28.));
+        .corner_radius(7)
+        .min_size(egui::vec2(0., 26.));
     ui.add(btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-pub fn segment(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+
+/// Ultra-minimalist top text tab with a razor-thin crimson underline when active.
+pub fn top_tab(ui: &mut egui::Ui, label: &str, active: bool, badge: usize) -> bool {
     let p = Palette::from_visuals(ui.visuals());
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(if active {
-                bold(13.5)
-            } else {
-                FontId::proportional(13.5)
-            })
-            .color(if active { p.accent } else { p.text }),
-    )
-    .fill(if active { p.tint } else { p.panel })
-    .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border }))
-    .corner_radius(9)
-    .min_size(egui::vec2(0., 32.));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-}
-pub fn nav(ui: &mut egui::Ui, id: Icon, title: &str, active: bool, badge: usize) -> bool {
-    let p = Palette::from_visuals(ui.visuals());
-    let (r, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-    if active || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(r, 10., if active { p.tint } else { p.background });
-    }
-    let c = if active { p.accent } else { p.muted };
-    glyph(
-        ui.painter(),
-        egui::pos2(r.left() + 20., r.center().y),
-        21.,
-        id,
-        c,
-    );
+    let fg = if active { p.text } else { p.muted };
+    let font = if active {
+        bold(13.5)
+    } else {
+        FontId::proportional(13.5)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let badge_w = if badge > 0 { 22. } else { 0. };
+    let w = galley.size().x + 22. + badge_w;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.), egui::Sense::click());
+    let text_fg = if active || resp.hovered() { p.text } else { p.muted };
+    let text_x = rect.left() + 11.;
     ui.painter().text(
-        egui::pos2(r.left() + 42., r.center().y),
+        egui::pos2(text_x, rect.center().y),
         Align2::LEFT_CENTER,
-        title,
+        label,
         if active {
-            bold(14.)
+            bold(13.5)
         } else {
-            FontId::proportional(14.)
+            FontId::proportional(13.5)
         },
-        if active { p.accent } else { p.text },
+        text_fg,
     );
     if badge > 0 {
-        let text = if badge > 99 {
+        let btxt = if badge > 99 {
             "99+".to_owned()
         } else {
             badge.to_string()
         };
         let pill = Rect::from_center_size(
-            egui::pos2(r.right() - 18., r.center().y),
-            Vec2::new(if text.len() > 2 { 30. } else { 22. }, 18.),
+            egui::pos2(rect.right() - 14., rect.center().y),
+            Vec2::new(if btxt.len() > 2 { 24. } else { 18. }, 16.),
         );
-        ui.painter().rect_filled(pill, 9., ACTION);
-        ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            text,
-            bold(11.),
-            C::WHITE,
+        ui.painter().rect_filled(pill, 8., ACTION);
+        ui.painter()
+            .text(pill.center(), Align2::CENTER_CENTER, btxt, bold(10.5), C::WHITE);
+    }
+    if active {
+        ui.painter().hline(
+            (rect.left() + 8.)..=(rect.right() - 8.),
+            rect.bottom() - 1.,
+            Stroke::new(2.0_f32, p.accent),
         );
     }
-    response
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+pub fn segment(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let p = Palette::from_visuals(ui.visuals());
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .font(if active {
+                bold(12.5)
+            } else {
+                FontId::proportional(12.5)
+            })
+            .color(if active { p.text } else { p.muted }),
+    )
+    .fill(if active { p.hover } else { C::TRANSPARENT })
+    .stroke(if active {
+        Stroke::new(1.0_f32, p.hairline)
+    } else {
+        Stroke::NONE
+    })
+    .corner_radius(7)
+    .min_size(egui::vec2(0., 28.));
+    ui.add(btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
@@ -510,9 +426,9 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, ok: bool) {
         (p.warning_bg, p.warning)
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), bold(11.5), fg);
-    let size = Vec2::new(galley.size().x + 20., 24.);
+    let size = Vec2::new(galley.size().x + 18., 22.);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 12., bg);
+    ui.painter().rect_filled(rect, 11., bg);
     ui.painter().galley(
         egui::pos2(
             rect.center().x - galley.size().x * 0.5,
@@ -527,5 +443,5 @@ pub fn status_dot(ui: &mut egui::Ui, ok: bool) {
     let p = Palette::from_visuals(ui.visuals());
     let color = if ok { p.safe } else { p.warning };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.5, color);
+    ui.painter().circle_filled(rect.center(), 4.0, color);
 }

@@ -146,8 +146,8 @@ fn start() -> Result<()> {
             .with_decorations(false)
             .with_drag_and_drop(true)
             .with_icon(icon)
-            .with_inner_size([940., 640.])
-            .with_min_inner_size([780., 560.]),
+            .with_inner_size([880., 630.])
+            .with_min_inner_size([740., 540.]),
         ..Default::default()
     };
     eframe::run_native(
