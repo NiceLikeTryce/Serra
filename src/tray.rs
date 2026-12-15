@@ -38,7 +38,7 @@ unsafe fn entry(h: HWND) -> NOTIFYICONDATAW {
 }
 unsafe fn load_tray_icon() -> HICON {
     let instance = GetModuleHandleW(ptr::null());
-    let resource_id = std::ptr::dangling::<u16>();
+    let resource_id = ptr::without_provenance::<u16>(1);
     let w = GetSystemMetrics(SM_CXSMICON).max(16);
     let h = GetSystemMetrics(SM_CYSMICON).max(16);
     let icon = LoadImageW(instance, resource_id, IMAGE_ICON, w, h, LR_DEFAULTCOLOR) as HICON;

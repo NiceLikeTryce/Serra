@@ -549,7 +549,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(18.);
-                        ui.label(RichText::new("Serra 1.1").size(11.5).color(p.muted));
+                        ui.label(RichText::new("Serra 1.1.1").size(11.5).color(p.muted));
                     });
                 });
             });

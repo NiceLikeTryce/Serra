@@ -239,7 +239,7 @@ impl WindowCorners {
             }
             if !self.icon_applied {
                 let instance = GetModuleHandleW(ptr::null());
-                let res_id = ptr::dangling::<u16>();
+                let res_id = ptr::without_provenance::<u16>(1);
                 let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
                 let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
                 let lg_w = GetSystemMetrics(SM_CXICON).max(32);
