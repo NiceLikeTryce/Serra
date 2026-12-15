@@ -42,6 +42,10 @@ pub struct Config {
     #[serde(default = "default_downloads")]
     pub usb_guard: bool,
     #[serde(default = "default_downloads")]
+    pub credential_guard: bool,
+    #[serde(default = "default_downloads")]
+    pub ransomware_guard: bool,
+    #[serde(default = "default_downloads")]
     pub exploit_guard: bool,
     #[serde(default = "default_downloads")]
     pub exploit_guard_strict_drop: bool,
@@ -163,6 +167,8 @@ impl Config {
             live_monitor: true,
             network_monitor: true,
             usb_guard: true,
+            credential_guard: true,
+            ransomware_guard: true,
             exploit_guard: true,
             exploit_guard_strict_drop: true,
             exploit_guard_whitelist_mode: true,

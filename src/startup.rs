@@ -2,15 +2,21 @@ use crate::{monitor, platform};
 use anyhow::{ensure, Result};
 use std::{
     fs,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone)]
 pub struct StartupItem {
     pub name: String,
     pub command: String,
-    pub source: String, // "Registry" or "Startup folder"
+    pub source: String, // "User Registry", "System Registry", "Startup folder", or "Scheduled task"
     pub folder_path: Option<PathBuf>,
+    pub registry_key: Option<String>,
+    pub task_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -23,14 +29,98 @@ pub struct BrowserExtension {
     pub risky_permissions: Vec<String>,
 }
 
+pub fn list_scheduled_tasks() -> Vec<StartupItem> {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/FO", "CSV", "/V", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut tasks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let cols = parse_csv_line(line);
+        if cols.len() < 9 {
+            continue;
+        }
+        let task_name = cols[1].trim();
+        let status = cols[3].trim();
+        let action = cols[8].trim();
+        if task_name.is_empty()
+            || task_name.starts_with(r"\Microsoft\")
+            || status.eq_ignore_ascii_case("Disabled")
+            || action.is_empty()
+            || action.eq_ignore_ascii_case("N/A")
+        {
+            continue;
+        }
+        if !seen.insert(task_name.to_ascii_lowercase()) {
+            continue;
+        }
+        let short = task_name.trim_start_matches('\\').to_owned();
+        tasks.push(StartupItem {
+            name: short,
+            command: action.to_owned(),
+            source: "Scheduled task".into(),
+            folder_path: None,
+            registry_key: None,
+            task_name: Some(task_name.to_owned()),
+        });
+    }
+    tasks.sort_by_key(|a| a.name.to_lowercase());
+    tasks
+}
+
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
 pub fn list_startup_items() -> Vec<StartupItem> {
     let mut items = Vec::new();
     for (name, command) in monitor::startup_entries() {
         items.push(StartupItem {
             name,
             command,
-            source: "Windows Registry".into(),
+            source: "User Registry".into(),
             folder_path: None,
+            registry_key: Some(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into()),
+            task_name: None,
+        });
+    }
+    for (name, command) in monitor::system_startup_entries() {
+        items.push(StartupItem {
+            name,
+            command,
+            source: "System Registry".into(),
+            folder_path: None,
+            registry_key: Some(r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".into()),
+            task_name: None,
         });
     }
     if let Some(dir) = platform::startup_folder() {
@@ -51,11 +141,14 @@ pub fn list_startup_items() -> Vec<StartupItem> {
                         command: path.display().to_string(),
                         source: "Startup folder".into(),
                         folder_path: Some(path),
+                        registry_key: None,
+                        task_name: None,
                     });
                 }
             }
         }
     }
+    items.extend(list_scheduled_tasks());
     items.sort_by_key(|a| a.name.to_lowercase());
     items
 }
@@ -65,13 +158,28 @@ pub fn disable_startup_item(item: &StartupItem) -> Result<String> {
         fs::remove_file(path)?;
         return Ok(format!("Removed {} from Startup folder.", item.name));
     }
-    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if let Some(task) = &item.task_name {
+        let out = Command::new("schtasks.exe")
+            .args(["/Change", "/TN", task, "/DISABLE"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "Could not disable scheduled task {} (Administrator permission may be required).",
+            item.name
+        );
+        return Ok(format!("Disabled scheduled task {}.", item.name));
+    }
+    let key = item
+        .registry_key
+        .as_deref()
+        .unwrap_or(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run");
     let out = platform::system("reg.exe")?
         .args(["delete", key, "/v", &item.name, "/f"])
         .output()?;
     ensure!(
         out.status.success(),
-        "Could not remove startup entry {}.",
+        "Could not remove startup entry {} (Administrator permission may be required).",
         item.name
     );
     Ok(format!("Disabled Windows startup entry {}.", item.name))
@@ -117,68 +225,130 @@ fn is_risky_perm(p: &str) -> Option<&'static str> {
 
 pub fn list_browser_extensions() -> Vec<BrowserExtension> {
     let mut out = Vec::new();
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return out;
-    };
-    let local = PathBuf::from(local);
-    let browsers = [
-        ("Chrome", local.join(r"Google\Chrome\User Data\Default\Extensions")),
-        ("Edge", local.join(r"Microsoft\Edge\User Data\Default\Extensions")),
-        ("Brave", local.join(r"BraveSoftware\Brave-Browser\User Data\Default\Extensions")),
-    ];
-    for (browser, root) in browsers {
-        let Ok(ids) = fs::read_dir(&root) else {
-            continue;
-        };
-        for id_entry in ids.flatten() {
-            let id_dir = id_entry.path();
-            if !id_dir.is_dir() {
-                continue;
-            }
-            let id = id_entry.file_name().to_string_lossy().into_owned();
-            let Ok(versions) = fs::read_dir(&id_dir) else {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        let browsers = [
+            ("Chrome", local.join(r"Google\Chrome\User Data\Default\Extensions")),
+            ("Edge", local.join(r"Microsoft\Edge\User Data\Default\Extensions")),
+            (
+                "Brave",
+                local.join(r"BraveSoftware\Brave-Browser\User Data\Default\Extensions"),
+            ),
+        ];
+        for (browser, root) in browsers {
+            let Ok(ids) = fs::read_dir(&root) else {
                 continue;
             };
-            let mut ver_dirs: Vec<PathBuf> = versions
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            ver_dirs.sort();
-            let Some(ver_dir) = ver_dirs.pop() else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(ver_dir.join("manifest.json")) else {
-                continue;
-            };
-            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let raw_name = manifest["name"].as_str().unwrap_or(&id);
-            let name = resolve_ext_name(&ver_dir, raw_name);
-            let version = manifest["version"].as_str().unwrap_or("").to_owned();
-            let mut risky = Vec::new();
-            for field in ["permissions", "host_permissions"] {
-                if let Some(arr) = manifest[field].as_array() {
-                    for p in arr.iter().filter_map(|x| x.as_str()) {
-                        if let Some(label) = is_risky_perm(p) {
-                            if !risky.contains(&label.to_owned()) {
-                                risky.push(label.to_owned());
+            for id_entry in ids.flatten() {
+                let id_dir = id_entry.path();
+                if !id_dir.is_dir() {
+                    continue;
+                }
+                let id = id_entry.file_name().to_string_lossy().into_owned();
+                let Ok(versions) = fs::read_dir(&id_dir) else {
+                    continue;
+                };
+                let mut ver_dirs: Vec<PathBuf> = versions
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                ver_dirs.sort();
+                let Some(ver_dir) = ver_dirs.pop() else {
+                    continue;
+                };
+                let Ok(bytes) = fs::read(ver_dir.join("manifest.json")) else {
+                    continue;
+                };
+                let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    continue;
+                };
+                let raw_name = manifest["name"].as_str().unwrap_or(&id);
+                let name = resolve_ext_name(&ver_dir, raw_name);
+                let version = manifest["version"].as_str().unwrap_or("").to_owned();
+                let mut risky = Vec::new();
+                for field in ["permissions", "host_permissions"] {
+                    if let Some(arr) = manifest[field].as_array() {
+                        for p in arr.iter().filter_map(|x| x.as_str()) {
+                            if let Some(label) = is_risky_perm(p) {
+                                if !risky.contains(&label.to_owned()) {
+                                    risky.push(label.to_owned());
+                                }
                             }
                         }
                     }
                 }
+                out.push(BrowserExtension {
+                    browser: browser.into(),
+                    id,
+                    name,
+                    version,
+                    path: id_dir,
+                    risky_permissions: risky,
+                });
             }
-            out.push(BrowserExtension {
-                browser: browser.into(),
-                id,
-                name,
-                version,
-                path: id_dir,
-                risky_permissions: risky,
-            });
         }
     }
+
+    // Also inspect Firefox extensions.json in user profiles
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let profiles_dir = PathBuf::from(roaming).join(r"Mozilla\Firefox\Profiles");
+        if let Ok(profiles) = fs::read_dir(profiles_dir) {
+            for prof in profiles.flatten() {
+                let ext_json = prof.path().join("extensions.json");
+                let Ok(bytes) = fs::read(&ext_json) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    continue;
+                };
+                let Some(addons) = val["addons"].as_array() else {
+                    continue;
+                };
+                for addon in addons {
+                    if addon["type"].as_str() != Some("extension") {
+                        continue;
+                    }
+                    if addon["location"].as_str() == Some("app-builtin") {
+                        continue;
+                    }
+                    let id = addon["id"].as_str().unwrap_or("").to_owned();
+                    let name = addon["defaultLocale"]["name"]
+                        .as_str()
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let version = addon["version"].as_str().unwrap_or("").to_owned();
+                    let path = addon["path"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    let mut risky = Vec::new();
+                    for field in ["permissions", "origins"] {
+                        if let Some(arr) = addon["userPermissions"][field].as_array() {
+                            for p in arr.iter().filter_map(|x| x.as_str()) {
+                                if let Some(label) = is_risky_perm(p) {
+                                    if !risky.contains(&label.to_owned()) {
+                                        risky.push(label.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !name.is_empty() {
+                        out.push(BrowserExtension {
+                            browser: "Firefox".into(),
+                            id,
+                            name,
+                            version,
+                            path,
+                            risky_permissions: risky,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     out.sort_by(|a, b| {
         b.risky_permissions
             .len()
@@ -189,7 +359,14 @@ pub fn list_browser_extensions() -> Vec<BrowserExtension> {
 }
 
 pub fn remove_extension(ext: &BrowserExtension) -> Result<String> {
-    ensure!(ext.path.is_dir(), "Extension folder not found.");
-    fs::remove_dir_all(&ext.path)?;
-    Ok(format!("Removed {} from {}.", ext.name, ext.browser))
+    if ext.path.is_dir() {
+        fs::remove_dir_all(&ext.path)?;
+        return Ok(format!("Removed {} from {}.", ext.name, ext.browser));
+    }
+    if ext.path.is_file() {
+        fs::remove_file(&ext.path)?;
+        return Ok(format!("Removed {} from {}.", ext.name, ext.browser));
+    }
+    ensure!(false, "Extension file or folder not found.");
+    unreachable!()
 }

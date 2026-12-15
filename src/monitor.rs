@@ -27,7 +27,8 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Registry::{
-            RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+            HKEY_LOCAL_MACHINE, KEY_READ,
         },
         Threading::{
             OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -152,14 +153,12 @@ fn terminate_pid(pid: u32) -> bool {
     }
 }
 
-pub(crate) fn startup_entries() -> BTreeMap<String, String> {
+fn read_run_key(hive: HKEY) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     unsafe {
         let mut key: HKEY = ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
-            != ERROR_SUCCESS
-        {
+        if RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
             return map;
         }
         let mut index = 0u32;
@@ -197,6 +196,14 @@ pub(crate) fn startup_entries() -> BTreeMap<String, String> {
         RegCloseKey(key);
     }
     map
+}
+
+pub(crate) fn startup_entries() -> BTreeMap<String, String> {
+    read_run_key(HKEY_CURRENT_USER)
+}
+
+pub(crate) fn system_startup_entries() -> BTreeMap<String, String> {
+    read_run_key(HKEY_LOCAL_MACHINE)
 }
 
 fn double_extension(path: &Path) -> bool {
@@ -314,6 +321,49 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             .into_iter()
             .filter(|p| seen_pids.insert(p.pid))
             .collect();
+
+        // Credential & Info-Stealer Guard: immediately stop known password/browser-dumping tools
+        if cfg.credential_guard {
+            for proc_info in &new_procs {
+                if crate::hardening::is_known_stealer_tool(&proc_info.name) {
+                    let terminated = terminate_pid(proc_info.pid);
+                    if terminated {
+                        counters.blocked.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let digest = format!(
+                        "{:x}",
+                        Sha256::digest(
+                            format!("stealer:{}:{}", proc_info.name, store::now()).as_bytes()
+                        )
+                    );
+                    let finding = Finding {
+                        path: proc_info
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
+                        digest,
+                        name: format!("Blocked password-stealing tool: {}", proc_info.name),
+                        confirmed: false,
+                        at: store::now(),
+                        origin: "Password Shield".into(),
+                        detail: if terminated {
+                            format!(
+                                "Serra Beta stopped {} before it could read saved logins or passwords.",
+                                proc_info.name
+                            )
+                        } else {
+                            format!(
+                                "Detected password-stealing tool {} running on this PC.",
+                                proc_info.name
+                            )
+                        },
+                        vt: None,
+                    };
+                    let _ = finding.save(&root);
+                    tray::alert(terminated);
+                }
+            }
+        }
 
         // Anti-cheat-safe Exploit Guard: stop protected games/apps from spawning shells or temp payloads
         if cfg.exploit_guard {

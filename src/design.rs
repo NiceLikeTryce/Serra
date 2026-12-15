@@ -13,6 +13,8 @@ pub struct Palette {
     pub pressed: C,
     pub warning: C,
     pub warning_bg: C,
+    pub safe: C,
+    pub safe_bg: C,
 }
 impl Palette {
     pub fn from_visuals(visuals: &egui::Visuals) -> Self {
@@ -33,20 +35,24 @@ impl Palette {
                 accent: C::from_rgb(178, 28, 52),
                 tint: C::from_rgb(255, 232, 236),
                 pressed: C::from_rgb(249, 211, 219),
-                warning: C::from_rgb(144, 64, 20),
-                warning_bg: C::from_rgb(255, 239, 225),
+                warning: C::from_rgb(154, 72, 18),
+                warning_bg: C::from_rgb(255, 243, 232),
+                safe: C::from_rgb(22, 128, 72),
+                safe_bg: C::from_rgb(232, 249, 239),
             },
             Appearance::Dark => Self {
-                background: C::from_rgb(13, 13, 15),
-                panel: C::from_rgb(23, 22, 25),
-                text: C::from_rgb(246, 242, 245),
-                muted: C::from_rgb(185, 176, 185),
-                border: C::from_rgb(57, 51, 57),
-                accent: C::from_rgb(255, 116, 132),
-                tint: C::from_rgb(54, 25, 34),
-                pressed: C::from_rgb(78, 33, 43),
-                warning: C::from_rgb(255, 182, 130),
-                warning_bg: C::from_rgb(63, 36, 24),
+                background: C::from_rgb(11, 11, 13),
+                panel: C::from_rgb(19, 19, 22),
+                text: C::from_rgb(245, 244, 247),
+                muted: C::from_rgb(158, 155, 165),
+                border: C::from_rgb(42, 40, 46),
+                accent: C::from_rgb(255, 108, 126),
+                tint: C::from_rgb(46, 22, 30),
+                pressed: C::from_rgb(68, 29, 39),
+                warning: C::from_rgb(255, 184, 116),
+                warning_bg: C::from_rgb(52, 33, 19),
+                safe: C::from_rgb(82, 214, 138),
+                safe_bg: C::from_rgb(20, 46, 33),
             },
         }
     }
@@ -79,6 +85,18 @@ pub fn title_bar(ctx: &egui::Context, palette: Palette) {
                 "Serra",
                 bold(16.),
                 palette.text,
+            );
+            let beta_pill = Rect::from_min_size(
+                pos2(brand.right() + 60., center - 9.),
+                vec2(40., 18.),
+            );
+            painter.rect_filled(beta_pill, 6., palette.tint);
+            painter.text(
+                beta_pill.center(),
+                Align2::CENTER_CENTER,
+                "BETA",
+                bold(10.),
+                palette.accent,
             );
             painter.hline(
                 rect.x_range(),
@@ -494,4 +512,32 @@ pub fn nav(ui: &mut egui::Ui, id: Icon, title: &str, active: bool, badge: usize)
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+pub fn status_pill(ui: &mut egui::Ui, label: &str, ok: bool) {
+    let p = Palette::from_visuals(ui.visuals());
+    let (bg, fg) = if ok {
+        (p.safe_bg, p.safe)
+    } else {
+        (p.warning_bg, p.warning)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), bold(11.5), fg);
+    let size = Vec2::new(galley.size().x + 20., 24.);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 12., bg);
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+pub fn status_dot(ui: &mut egui::Ui, ok: bool) {
+    let p = Palette::from_visuals(ui.visuals());
+    let color = if ok { p.safe } else { p.warning };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.5, color);
 }

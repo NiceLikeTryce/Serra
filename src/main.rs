@@ -6,6 +6,7 @@ mod definitions;
 mod design;
 mod engine;
 mod exploit_guard;
+mod hardening;
 mod monitor;
 mod network;
 mod platform;
@@ -48,6 +49,26 @@ fn start() -> Result<()> {
                 }
                 return Ok(());
             }
+            Some("--harden") => {
+                if let Some(raw) = args.get(1).and_then(|s| s.to_str()) {
+                    for part in raw.split(',') {
+                        if let Some(id) = hardening::CheckId::from_cli_key(part) {
+                            hardening::apply_fix_direct(id)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Some("--unharden") => {
+                if let Some(raw) = args.get(1).and_then(|s| s.to_str()) {
+                    for part in raw.split(',') {
+                        if let Some(id) = hardening::CheckId::from_cli_key(part) {
+                            hardening::revert_fix_direct(id)?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             Some("--update") => {
                 definitions::update(&root)?;
                 return Ok(());
@@ -76,7 +97,7 @@ fn start() -> Result<()> {
             return Ok(());
         }
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let title: Vec<_> = "Serra\0".encode_utf16().collect();
+        let title: Vec<_> = "Serra Beta\0".encode_utf16().collect();
         unsafe {
             let h = FindWindowW(std::ptr::null(), title.as_ptr());
             if !h.is_null() {
@@ -121,16 +142,16 @@ fn start() -> Result<()> {
     };
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Serra")
+            .with_title("Serra Beta")
             .with_decorations(false)
             .with_drag_and_drop(true)
             .with_icon(icon)
-            .with_inner_size([980., 660.])
-            .with_min_inner_size([780., 570.]),
+            .with_inner_size([940., 640.])
+            .with_min_inner_size([780., 560.]),
         ..Default::default()
     };
     eframe::run_native(
-        "Serra",
+        "Serra Beta",
         opts,
         Box::new(move |cc| {
             design::install(&cc.egui_ctx);
@@ -144,7 +165,7 @@ fn main() {
     if let Err(e) = start() {
         if std::env::args_os().len() == 1 {
             rfd::MessageDialog::new()
-                .set_title("Serra")
+                .set_title("Serra Beta")
                 .set_description(format!("{e:#}"))
                 .show();
         } else {

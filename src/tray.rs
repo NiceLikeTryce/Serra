@@ -38,7 +38,7 @@ unsafe fn entry(h: HWND) -> NOTIFYICONDATAW {
 }
 unsafe fn load_tray_icon() -> HICON {
     let instance = GetModuleHandleW(ptr::null());
-    let resource_id = 1usize as *const u16;
+    let resource_id = std::ptr::dangling::<u16>();
     let w = GetSystemMetrics(SM_CXSMICON).max(16);
     let h = GetSystemMetrics(SM_CYSMICON).max(16);
     let icon = LoadImageW(instance, resource_id, IMAGE_ICON, w, h, LR_DEFAULTCOLOR) as HICON;
@@ -56,7 +56,7 @@ unsafe fn add(h: HWND) {
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = INTERACT;
     n.hIcon = load_tray_icon();
-    n.szTip = text("Serra · Open dashboard");
+    n.szTip = text("Serra Beta · Open dashboard");
     Shell_NotifyIconW(NIM_ADD, &n);
 }
 unsafe fn show_menu(h: HWND) {
@@ -93,7 +93,7 @@ unsafe fn show_menu(h: HWND) {
             }
         }
         MENU_QUIT => {
-            let dashboard = FindWindowW(ptr::null(), wide("Serra").as_ptr());
+            let dashboard = FindWindowW(ptr::null(), wide("Serra Beta").as_ptr());
             if !dashboard.is_null() {
                 PostMessageW(dashboard, WM_CLOSE, 0, 0);
             }
@@ -120,9 +120,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             let mut n = entry(h);
             n.uFlags = NIF_INFO;
             n.dwInfoFlags = if w != 0 { NIIF_INFO } else { NIIF_WARNING };
-            n.szInfoTitle = text("Serra");
+            n.szInfoTitle = text("Serra Beta");
             n.szInfo = text(if w != 0 {
-                "Quick scan complete. Open Serra to view the report."
+                "Quick scan complete. Open Serra Beta to view the report."
             } else {
                 "Could not start quick scan (another scan may already be running)."
             });
@@ -133,11 +133,11 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             let mut n = entry(h);
             n.uFlags = NIF_INFO;
             n.dwInfoFlags = NIIF_WARNING;
-            n.szInfoTitle = text("Serra");
+            n.szInfoTitle = text("Serra Beta");
             n.szInfo = text(if w != 0 {
-                "A detected file was quarantined. Open Findings for details."
+                "A threat was blocked and quarantined. Open Serra Beta for details."
             } else {
-                "A file needs review. Open Findings for details."
+                "A security alert needs review. Open Serra Beta for details."
             });
             Shell_NotifyIconW(NIM_MODIFY, &n);
             0

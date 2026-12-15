@@ -71,6 +71,13 @@ pub fn download_folders() -> Vec<PathBuf> {
 pub fn startup_folder() -> Option<PathBuf> {
     known(&FOLDERID_Startup).ok().filter(|p| p.is_dir())
 }
+pub fn personal_folders() -> Vec<PathBuf> {
+    [&FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Desktop]
+        .into_iter()
+        .filter_map(|id| known(id).ok())
+        .filter(|p| p.is_dir())
+        .collect()
+}
 pub fn removable_drives() -> Vec<PathBuf> {
     let mask = unsafe { GetLogicalDrives() };
     (0..26)
@@ -219,7 +226,7 @@ impl WindowCorners {
             UI::{Shell::SetWindowSubclass, WindowsAndMessaging::*},
         };
         unsafe {
-            let window = FindWindowW(ptr::null(), wide("Serra").as_ptr());
+            let window = FindWindowW(ptr::null(), wide("Serra Beta").as_ptr());
             let mut owner = 0;
             if window.is_null()
                 || GetWindowThreadProcessId(window, &mut owner) == 0

@@ -339,6 +339,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
     let mut folders = Vec::new();
     let mut allowlist: Vec<PathBuf> = Vec::new();
     let mut live_enabled = true;
+    let mut cfg_ransomware_guard = true;
     let mut paused = false;
     let mut seen_usb: HashSet<PathBuf> = platform::removable_drives().into_iter().collect();
     let mut last_sched_scan: u64 = store::read(&root.join("scheduled_scan.json")).unwrap_or(0);
@@ -368,6 +369,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
             let cfg = Config::load(root)?;
             paused = cfg.is_paused();
             live_enabled = cfg.live_monitor && !paused;
+            cfg_ransomware_guard = cfg.ransomware_guard && !paused;
             allowlist = cfg.allowlist.clone();
             if !cfg.auto
                 && !cfg.realtime
@@ -477,6 +479,13 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                     wanted.insert(volume);
                 }
             }
+            if cfg.ransomware_guard && !paused {
+                for personal in platform::personal_folders() {
+                    if !wanted.iter().any(|w| personal.starts_with(w)) {
+                        wanted.insert(personal);
+                    }
+                }
+            }
             for p in watched.difference(&wanted).cloned().collect::<Vec<_>>() {
                 let _ = watcher.unwatch(&p);
                 watched.remove(&p);
@@ -550,7 +559,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 continue;
             }
             if !p.starts_with(root) && !store::path_allowed(&allowlist, &p) {
-                if live_enabled {
+                if live_enabled || cfg_ransomware_guard {
                     if burst_start.elapsed() > Duration::from_secs(3) {
                         burst_start = Instant::now();
                         burst_paths.clear();
@@ -567,7 +576,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                             name: "Rapid changes detected".into(),
                             confirmed: false,
                             at: store::now(),
-                            origin: "Live monitor".into(),
+                            origin: "Ransomware Shield".into(),
                             detail: format!(
                                 "{} files modified rapidly in {}",
                                 burst_paths.len(),
