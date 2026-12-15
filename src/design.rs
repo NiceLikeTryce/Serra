@@ -331,40 +331,113 @@ pub fn note(ui: &mut egui::Ui, s: impl Into<String>) {
     );
 }
 
-pub fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
-    ui.add(primary_button(s))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+fn paint_centered_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    font: FontId,
+    text_color: C,
+    fill: C,
+    hover_fill: C,
+    active_fill: C,
+    stroke: Stroke,
+    corner_radius: f32,
+    pad_x: f32,
+    height: f32,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let fg = if enabled {
+        text_color
+    } else {
+        text_color.gamma_multiply(0.6)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let size = Vec2::new(galley.size().x + pad_x * 2., height);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if !enabled {
+            fill.gamma_multiply(0.55)
+        } else if resp.is_pointer_button_down_on() {
+            active_fill
+        } else if resp.hovered() {
+            hover_fill
+        } else {
+            fill
+        };
+        if bg != C::TRANSPARENT {
+            ui.painter().rect_filled(rect, corner_radius, bg);
+        }
+        if stroke != Stroke::NONE {
+            ui.painter()
+                .rect_stroke(rect, corner_radius, stroke, egui::StrokeKind::Inside);
+        }
+        let bounds = galley.mesh_bounds;
+        let center_offset = if bounds.is_positive() {
+            bounds.center().to_vec2()
+        } else {
+            galley.size() * 0.5
+        };
+        let pos = egui::pos2(
+            (rect.center().x - center_offset.x).round(),
+            (rect.center().y - center_offset.y).round(),
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-pub fn primary_button(s: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(s).font(bold(13.)).color(C::WHITE))
-        .fill(ACTION)
-        .stroke(Stroke::NONE)
-        .corner_radius(8)
-        .min_size(egui::vec2(0., 32.))
+pub fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
+    paint_centered_button(
+        ui,
+        s,
+        bold(13.),
+        C::WHITE,
+        ACTION,
+        C::from_rgb(224, 34, 68),
+        C::from_rgb(176, 16, 46),
+        Stroke::NONE,
+        8.,
+        13.,
+        32.,
+    )
 }
 
 pub fn subtle_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let p = Palette::from_visuals(ui.visuals());
-    let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(p.text))
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.hairline))
-        .corner_radius(8)
-        .min_size(egui::vec2(0., 28.));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    paint_centered_button(
+        ui,
+        label,
+        bold(12.5),
+        p.text,
+        p.surface,
+        p.hover,
+        p.pressed,
+        Stroke::new(1.0_f32, p.hairline),
+        8.,
+        13.,
+        28.,
+    )
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, label: &str, destructive: bool) -> egui::Response {
     let p = Palette::from_visuals(ui.visuals());
     let color = if destructive { p.accent } else { p.muted };
-    let btn = egui::Button::new(RichText::new(label).font(bold(12.5)).color(color))
-        .fill(C::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(7)
-        .min_size(egui::vec2(0., 26.));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    paint_centered_button(
+        ui,
+        label,
+        bold(12.5),
+        color,
+        C::TRANSPARENT,
+        p.hover,
+        p.pressed,
+        Stroke::NONE,
+        7.,
+        10.,
+        26.,
+    )
 }
 
 /// Ultra-minimalist top text tab with a razor-thin crimson underline when active.

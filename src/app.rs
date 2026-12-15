@@ -566,7 +566,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.5").size(12.).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.6").size(12.).color(p.muted));
                     });
                 });
             });
@@ -799,7 +799,8 @@ impl App {
                             "Fix"
                         };
                         if ui
-                            .add_enabled(self.job.is_none(), d::primary_button(label))
+                            .add_enabled_ui(self.job.is_none(), |ui| d::primary(ui, label))
+                            .inner
                             .clicked()
                         {
                             self.run_hardening_fix(chk.id);
