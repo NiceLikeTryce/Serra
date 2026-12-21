@@ -3,7 +3,7 @@ use std::{
     os::windows::process::CommandExt,
     process::Command,
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
 };
 use windows_sys::Win32::{
@@ -13,6 +13,11 @@ use windows_sys::Win32::{
 };
 
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
+static SILENT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_silent(on: bool) {
+    SILENT.store(on, Ordering::Relaxed);
+}
 const INTERACT: u32 = WM_APP + 1;
 const ALERT: u32 = WM_APP + 2;
 const SCAN_DONE: u32 = WM_APP + 3;
@@ -199,6 +204,9 @@ pub fn start() {
     });
 }
 pub fn alert(isolated: bool) {
+    if SILENT.load(Ordering::Relaxed) {
+        return;
+    }
     let h = WINDOW.load(Ordering::Acquire) as HWND;
     if !h.is_null() {
         unsafe {

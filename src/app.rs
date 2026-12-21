@@ -87,6 +87,7 @@ pub struct App {
     exploit_events: Vec<exploit_guard::ExploitEvent>,
     exploit_input: String,
     exploit_allow_input: String,
+    game_mode_app: Option<&'static str>,
     startup_loaded: bool,
 
     notice: String,
@@ -138,6 +139,7 @@ impl App {
             exploit_events: Vec::new(),
             exploit_input: String::new(),
             exploit_allow_input: String::new(),
+            game_mode_app: None,
             startup_loaded: false,
             notice,
             failed: false,
@@ -179,8 +181,27 @@ impl App {
         self.bg_scan = engine::load_active_scan(&self.root);
         self.exploit_events = exploit_guard::load_events(&self.root);
         let procs = monitor::running_process_names();
+        self.game_mode_app = monitor::detect_game_or_stream(&procs);
         self.exploit_running =
             exploit_guard::running_protected_names(&procs, &self.config.exploit_guard_apps);
+    }
+
+    fn allow_blocked_app(&mut self, child_name: &str) {
+        if let Some(norm) = exploit_guard::normalize_exe_name(child_name) {
+            if !self
+                .config
+                .exploit_guard_allowed_children
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&norm))
+            {
+                self.config.exploit_guard_allowed_children.push(norm.clone());
+                self.save_config();
+            }
+            self.exploit_events
+                .retain(|e| !e.child_name.eq_ignore_ascii_case(&norm));
+            let _ = store::save(&self.root.join("exploit_events.json"), &self.exploit_events);
+            self.set_notice(format!("Allowed {norm}."), false);
+        }
     }
 
     fn refresh_startup_and_extensions(&mut self) {
@@ -541,11 +562,15 @@ impl App {
                     let active = self.monitor_live && !self.config.is_paused();
                     d::status_dot(ui, active);
                     let status_label = if self.config.is_paused() {
-                        "Guard paused · Click to resume"
+                        "Guard paused · Click to resume".to_owned()
                     } else if self.monitor_live {
-                        "Live guard on"
+                        if let Some(app_name) = self.game_mode_app {
+                            format!("Live guard on · Game mode ({app_name})")
+                        } else {
+                            "Live guard on".to_owned()
+                        }
                     } else {
-                        "Guard offline"
+                        "Guard offline".to_owned()
                     };
                     if ui
                         .add(
@@ -566,7 +591,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.7").size(12.).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.8").size(12.).color(p.muted));
                     });
                 });
             });
@@ -636,6 +661,18 @@ impl App {
                     )
                 };
                 d::note(ui, sub);
+                let gm_text = match self.game_mode_app {
+                    Some(app_name) => format!("Game mode on ({app_name})"),
+                    None => "Game mode off".to_owned(),
+                };
+                let checked = self.health.live_checked;
+                let blocked = self.health.live_blocked;
+                let today_line = if blocked == 0 {
+                    format!("Today: all quiet · checked {checked} files · {gm_text}")
+                } else {
+                    format!("Today: checked {checked} files · {blocked} blocked · {gm_text}")
+                };
+                ui.label(RichText::new(today_line).size(11.5).color(p.muted));
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if self.job.is_none() {
@@ -649,7 +686,7 @@ impl App {
                             self.start_scan(Kind::Quick, Vec::new());
                         }
                     } else if !open_fixes.is_empty() {
-                        if d::primary(ui, &format!("Lock Down ({})", open_fixes.len())).clicked() {
+                        if d::primary(ui, &format!("Fix All ({})", open_fixes.len())).clicked() {
                             self.run_hardening_batch(open_fixes);
                         }
                         if d::subtle_button(ui, "Quick Scan").clicked() {
@@ -675,7 +712,44 @@ impl App {
             });
         });
 
-        ui.add_space(20.);
+        ui.add_space(14.);
+        if let Some(ev) = self.exploit_events.first().cloned() {
+            let mut do_allow = false;
+            let mut do_dismiss = false;
+            egui::Frame::new()
+                .fill(p.warning_bg)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Blocked {} (started by {})",
+                                ev.child_name, ev.parent_name
+                            ))
+                            .size(12.5)
+                            .color(p.warning),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if d::ghost_button(ui, "Dismiss", false).clicked() {
+                                do_dismiss = true;
+                            }
+                            if d::subtle_button(ui, "Allow").clicked() {
+                                do_allow = true;
+                            }
+                        });
+                    });
+                });
+            if do_allow {
+                self.allow_blocked_app(&ev.child_name);
+            } else if do_dismiss {
+                self.exploit_events.remove(0);
+                let _ = store::save(&self.root.join("exploit_events.json"), &self.exploit_events);
+            }
+            ui.add_space(10.);
+        } else {
+            ui.add_space(6.);
+        }
         d::hairline(ui, p);
 
         // 5 flat minimalist rows separated only by whisper-thin hairlines
@@ -1079,6 +1153,42 @@ impl App {
                     });
                 },
             );
+            if !self.exploit_events.is_empty() {
+                ui.add_space(8.);
+                let mut to_allow: Option<String> = None;
+                let mut clear_all = false;
+                ui.collapsing(
+                    RichText::new(format!("Recent blocks ({})", self.exploit_events.len()))
+                        .font(d::bold(13.)),
+                    |ui| {
+                        for ev in self.exploit_events.iter().take(8) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} (from {})",
+                                        ev.child_name, ev.parent_name
+                                    ))
+                                    .size(12.5),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if d::subtle_button(ui, "Allow").clicked() {
+                                        to_allow = Some(ev.child_name.clone());
+                                    }
+                                });
+                            });
+                        }
+                        if d::ghost_button(ui, "Clear list", false).clicked() {
+                            clear_all = true;
+                        }
+                    },
+                );
+                if let Some(name) = to_allow {
+                    self.allow_blocked_app(&name);
+                } else if clear_all {
+                    self.exploit_events.clear();
+                    let _ = exploit_guard::clear_events(&self.root);
+                }
+            }
         }
     }
 
@@ -1317,6 +1427,42 @@ impl App {
                     }
                 },
             );
+            if !self.exploit_events.is_empty() {
+                ui.add_space(8.);
+                let mut to_allow: Option<String> = None;
+                let mut clear_all = false;
+                ui.collapsing(
+                    RichText::new(format!("Recent blocks ({})", self.exploit_events.len()))
+                        .font(d::bold(13.)),
+                    |ui| {
+                        for ev in self.exploit_events.iter().take(8) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} (from {})",
+                                        ev.child_name, ev.parent_name
+                                    ))
+                                    .size(12.5),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if d::subtle_button(ui, "Allow").clicked() {
+                                        to_allow = Some(ev.child_name.clone());
+                                    }
+                                });
+                            });
+                        }
+                        if d::ghost_button(ui, "Clear list", false).clicked() {
+                            clear_all = true;
+                        }
+                    },
+                );
+                if let Some(name) = to_allow {
+                    self.allow_blocked_app(&name);
+                } else if clear_all {
+                    self.exploit_events.clear();
+                    let _ = exploit_guard::clear_events(&self.root);
+                }
+            }
         }
     }
 

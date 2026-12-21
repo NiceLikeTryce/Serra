@@ -76,6 +76,41 @@ fn exe_name_from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+const GAME_AND_STREAM_APPS: &[(&str, &str)] = &[
+    ("obs64.exe", "OBS Studio"),
+    ("obs32.exe", "OBS Studio"),
+    ("streamlabs obs.exe", "Streamlabs"),
+    ("league of legends.exe", "League of Legends"),
+    ("valorant.exe", "VALORANT"),
+    ("valorant-win64-shipping.exe", "VALORANT"),
+    ("cs2.exe", "Counter-Strike 2"),
+    ("wowclassic.exe", "World of Warcraft"),
+    ("wow.exe", "World of Warcraft"),
+    ("dota2.exe", "Dota 2"),
+    ("overwatch.exe", "Overwatch"),
+    ("r5apex.exe", "Apex Legends"),
+    ("fortniteclient-win64-shipping.exe", "Fortnite"),
+    ("rocketleague.exe", "Rocket League"),
+    ("eldenring.exe", "Elden Ring"),
+    ("gta5.exe", "GTA V"),
+    ("cod.exe", "Call of Duty"),
+    ("iw4mp.exe", "Call of Duty"),
+    ("iw4x.exe", "Call of Duty"),
+    ("minecraft.windows.exe", "Minecraft"),
+];
+
+pub(crate) fn detect_game_or_stream(procs: &HashMap<u32, String>) -> Option<&'static str> {
+    for name in procs.values() {
+        let lower = name.to_ascii_lowercase();
+        for &(exe, label) in GAME_AND_STREAM_APPS {
+            if lower == exe {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn running_process_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
     unsafe {
@@ -316,6 +351,8 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             .collect();
         let active_pids: HashSet<u32> = pid_names.keys().copied().collect();
         seen_pids.retain(|p| active_pids.contains(p));
+        let in_game_mode = detect_game_or_stream(&pid_names).is_some();
+        tray::set_silent(in_game_mode);
 
         let new_procs: Vec<ProcInfo> = current_procs
             .into_iter()
@@ -434,7 +471,7 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             }
         }
 
-        if !cfg.live_monitor {
+        if !cfg.live_monitor || in_game_mode {
             continue;
         }
 
@@ -579,5 +616,17 @@ mod tests {
         assert!(double_extension(Path::new("photo.JPG.scr")));
         assert!(!double_extension(Path::new("Serra.exe")));
         assert!(!double_extension(Path::new("report.pdf")));
+    }
+
+    #[test]
+    fn detects_game_and_stream_mode() {
+        let mut procs = HashMap::new();
+        procs.insert(100, "explorer.exe".into());
+        assert_eq!(detect_game_or_stream(&procs), None);
+        procs.insert(200, "League of Legends.exe".into());
+        assert_eq!(detect_game_or_stream(&procs), Some("League of Legends"));
+        procs.clear();
+        procs.insert(300, "obs64.exe".into());
+        assert_eq!(detect_game_or_stream(&procs), Some("OBS Studio"));
     }
 }
