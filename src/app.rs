@@ -8,6 +8,7 @@ use crate::{
     hardening::{self, AuditReport, CheckId, OutdatedApp, Pillar},
     monitor, network, platform, startup,
     store::{self, Appearance, Config, Finding, Health, Report, Startup, VtReport},
+    updater,
     vault::{self, Entry},
 };
 use anyhow::Result;
@@ -591,15 +592,44 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("v1.1.10")
-                                .monospace()
-                                .size(12.)
-                                .color(p.muted),
-                        );
+                        let ver = format!("v{}", updater::CURRENT_VERSION);
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(ver).monospace().size(12.).color(p.muted),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to check for Serra updates")
+                            .clicked()
+                        {
+                            self.start_app_update();
+                        }
                     });
                 });
             });
+    }
+
+    fn start_app_update(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.run_background_task("Checking for Serra updates...", move || {
+            match updater::check_and_update()? {
+                updater::AppUpdateOutcome::UpToDate(v) => {
+                    Ok(format!("Serra is already up to date ({v})."))
+                }
+                updater::AppUpdateOutcome::Installing(v) => {
+                    Ok(format!("Update ready! Restarting into Serra {v}..."))
+                }
+                updater::AppUpdateOutcome::OpenedPage(version) => {
+                    Ok(format!(
+                        "Serra {version} is available! Opened the download page."
+                    ))
+                }
+            }
+        });
     }
 
     fn render_notice_bar(&mut self, ui: &mut egui::Ui, p: d::Palette) {
@@ -2047,6 +2077,32 @@ impl App {
                         self.config.startup = mode;
                         self.save_config();
                     }
+                }
+            });
+        });
+        ui.add_space(12.);
+        d::hairline(ui, p);
+
+        // Serra App Update
+        ui.add_space(12.);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Serra App Update")
+                        .font(d::bold(13.5))
+                        .color(p.text),
+                );
+                d::note(
+                    ui,
+                    format!(
+                        "Current version: v{} · Checks GitHub for newer releases",
+                        updater::CURRENT_VERSION
+                    ),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if self.job.is_none() && d::subtle_button(ui, "Update Serra").clicked() {
+                    self.start_app_update();
                 }
             });
         });

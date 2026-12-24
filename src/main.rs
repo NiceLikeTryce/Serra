@@ -13,6 +13,7 @@ mod platform;
 mod startup;
 mod store;
 mod tray;
+mod updater;
 mod vault;
 mod watch;
 use anyhow::Result;
