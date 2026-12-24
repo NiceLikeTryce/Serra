@@ -92,7 +92,16 @@ fn start() -> Result<()> {
             _ => anyhow::bail!("Unknown command"),
         }
     }
-    let Some(_single) = platform::Instance::lock("Dashboard")? else {
+    let preview_mode = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|n| n.contains("preview"));
+    let mutex_name = if preview_mode {
+        "DashboardPreview"
+    } else {
+        "Dashboard"
+    };
+    let Some(_single) = platform::Instance::lock(mutex_name)? else {
         if minimized {
             return Ok(());
         }
@@ -112,26 +121,30 @@ fn start() -> Result<()> {
         }
         return Ok(());
     };
-    let _ = context::install_menu();
+    if !preview_mode {
+        let _ = context::install_menu();
+    }
     let cfg = store::Config::load(&root)?;
     if !root.join("settings.json").exists() {
         cfg.save(&root)?
     }
     let mut notice = String::new();
-    if let Err(e) = platform::autostart(&cfg).and_then(|_| {
-        if cfg.realtime
-            || cfg.auto
-            || cfg.live_monitor
-            || cfg.network_monitor
-            || cfg.usb_guard
-            || cfg.scan_schedule != store::ScanSchedule::Off
-        {
-            platform::launch_watch()
-        } else {
-            Ok(())
+    if !preview_mode {
+        if let Err(e) = platform::autostart(&cfg).and_then(|_| {
+            if cfg.realtime
+                || cfg.auto
+                || cfg.live_monitor
+                || cfg.network_monitor
+                || cfg.usb_guard
+                || cfg.scan_schedule != store::ScanSchedule::Off
+            {
+                platform::launch_watch()
+            } else {
+                Ok(())
+            }
+        }) {
+            notice = format!("Background setup needs attention: {e}")
         }
-    }) {
-        notice = format!("Background setup needs attention: {e}")
     }
     let img = image::load_from_memory(include_bytes!("../assets/serra.png"))?.to_rgba8();
     let (width, height) = img.dimensions();

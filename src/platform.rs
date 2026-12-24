@@ -265,7 +265,7 @@ impl WindowCorners {
                 return;
             }
             let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let diam = (24. * scale).round() as i32;
+            let diam = (32. * scale).round() as i32;
             let maximized = IsZoomed(window) != 0;
             let shape = (w, h, diam, maximized);
             if self.last == Some(shape) {
@@ -338,7 +338,15 @@ unsafe extern "system" fn frame_hit_test(
             if point.y < pixels(crate::design::TITLE_HEIGHT)
                 && point.x < rect.right - pixels(crate::design::TITLE_CONTROLS)
             {
-                return HTCAPTION as isize;
+                let (nav_l, nav_r) = crate::design::nav_pill_bounds();
+                let in_nav = nav_r > nav_l
+                    && point.x >= pixels(nav_l)
+                    && point.x <= pixels(nav_r)
+                    && point.y >= pixels(8.)
+                    && point.y <= pixels(crate::design::TITLE_HEIGHT - 8.);
+                if !in_nav {
+                    return HTCAPTION as isize;
+                }
             }
             return HTCLIENT as isize;
         }
