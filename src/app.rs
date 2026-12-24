@@ -103,6 +103,7 @@ pub struct App {
     vt_picker: Option<VtPicker>,
     vt_popup: Option<context::VtScanSummary>,
     detail_popup: Option<Finding>,
+    expanded_paths: HashSet<String>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -154,6 +155,7 @@ impl App {
             vt_picker: None,
             vt_popup: None,
             detail_popup: None,
+            expanded_paths: HashSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         app.refresh();
@@ -591,7 +593,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.8").size(12.).color(p.muted));
+                        ui.label(RichText::new("Serra v1.1.9").size(12.).color(p.muted));
                     });
                 });
             });
@@ -1571,6 +1573,12 @@ impl App {
         }
     }
 
+    fn toggle_expanded_path(&mut self, key: String) {
+        if !self.expanded_paths.remove(&key) {
+            self.expanded_paths.insert(key);
+        }
+    }
+
     fn render_alerts_list(&mut self, ui: &mut egui::Ui, p: d::Palette) {
         if self.findings.is_empty() {
             ui.add_space(16.);
@@ -1579,23 +1587,57 @@ impl App {
             return;
         }
         let mut action: Option<(usize, &str)> = None;
+        let mut toggle_key: Option<String> = None;
+        let mut copy_path: Option<String> = None;
         for (i, f) in self.findings.iter().enumerate() {
+            let key = format!("alert:{i}:{}", f.path.display());
+            let expanded = self.expanded_paths.contains(&key);
             ui.add_space(10.);
             let dangerous = f.confirmed || f.vt.as_ref().is_some_and(|v| v.malicious > 0);
             ui.horizontal(|ui| {
                 d::status_dot(ui, !dangerous);
                 ui.add_space(4.);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&f.name).font(d::bold(13.5)).color(p.text));
-                    d::note(
-                        ui,
-                        format!(
-                            "{} · {} · {}",
-                            f.origin,
-                            store::shorten_path(&f.path),
-                            when(f.at)
-                        ),
-                    );
+                    let name_resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(&f.name).font(d::bold(13.5)).color(p.text))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if expanded {
+                            "Click to hide full path"
+                        } else {
+                            "Click to show full path"
+                        });
+                    let arrow = if expanded { "▾" } else { "▸" };
+                    let meta_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{arrow} {} · {} · {}",
+                                    f.origin,
+                                    store::shorten_path(&f.path),
+                                    when(f.at)
+                                ))
+                                .size(12.)
+                                .color(p.muted),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if expanded {
+                            "Click to hide full path"
+                        } else {
+                            "Click to show full path"
+                        });
+                    if name_resp.clicked() || meta_resp.clicked() {
+                        toggle_key = Some(key.clone());
+                    }
+                    if expanded {
+                        if let Some(copied) = render_expanded_path_box(ui, p, &f.path) {
+                            copy_path = Some(copied);
+                        }
+                    }
                     if !f.detail.is_empty() {
                         d::note(ui, &f.detail);
                     }
@@ -1622,6 +1664,14 @@ impl App {
             });
             ui.add_space(10.);
             d::hairline(ui, p);
+        }
+
+        if let Some(key) = toggle_key {
+            self.toggle_expanded_path(key);
+        }
+        if let Some(full) = copy_path {
+            ui.ctx().copy_text(full);
+            self.set_notice("Copied full file path.", false);
         }
 
         if let Some((i, act)) = action {
@@ -1662,12 +1712,51 @@ impl App {
             return;
         }
         let mut action: Option<(usize, bool)> = None;
+        let mut toggle_key: Option<String> = None;
+        let mut copy_path: Option<String> = None;
         for (i, entry) in self.vault.iter().enumerate() {
+            let key = format!("quarantine:{i}:{}", entry.finding.path.display());
+            let expanded = self.expanded_paths.contains(&key);
             ui.add_space(10.);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&entry.finding.name).font(d::bold(13.5)));
-                    d::note(ui, store::shorten_path(&entry.finding.path));
+                    let name_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&entry.finding.name)
+                                    .font(d::bold(13.5))
+                                    .color(p.text),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if expanded {
+                            "Click to hide full path"
+                        } else {
+                            "Click to show full path"
+                        });
+                    let arrow = if expanded { "▾" } else { "▸" };
+                    let path_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{arrow} {}",
+                                    store::shorten_path(&entry.finding.path)
+                                ))
+                                .size(12.)
+                                .color(p.muted),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if expanded {
+                            "Click to hide full path"
+                        } else {
+                            "Click to show full path"
+                        });
+                    if name_resp.clicked() || path_resp.clicked() {
+                        toggle_key = Some(key.clone());
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if d::ghost_button(ui, "Delete", true).clicked() {
@@ -1678,8 +1767,20 @@ impl App {
                     }
                 });
             });
+            if expanded {
+                if let Some(copied) = render_expanded_path_box(ui, p, &entry.finding.path) {
+                    copy_path = Some(copied);
+                }
+            }
             ui.add_space(10.);
             d::hairline(ui, p);
+        }
+        if let Some(key) = toggle_key {
+            self.toggle_expanded_path(key);
+        }
+        if let Some(full) = copy_path {
+            ui.ctx().copy_text(full);
+            self.set_notice("Copied full file path.", false);
         }
         if let Some((i, restore)) = action {
             let entry = self.vault[i].clone();
@@ -1707,18 +1808,51 @@ impl App {
             return;
         }
         let mut remove_idx = None;
+        let mut toggle_key: Option<String> = None;
+        let mut copy_path: Option<String> = None;
         for (i, path) in self.config.allowlist.iter().enumerate() {
+            let key = format!("allowed:{i}:{}", path.display());
+            let expanded = self.expanded_paths.contains(&key);
             ui.add_space(8.);
             ui.horizontal(|ui| {
-                ui.label(store::shorten_path(path));
+                let arrow = if expanded { "▾" } else { "▸" };
+                let path_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{arrow} {}", store::shorten_path(path)))
+                                .color(p.text),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if expanded {
+                        "Click to hide full path"
+                    } else {
+                        "Click to show full path"
+                    });
+                if path_resp.clicked() {
+                    toggle_key = Some(key.clone());
+                }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if d::ghost_button(ui, "Remove", true).clicked() {
                         remove_idx = Some(i);
                     }
                 });
             });
+            if expanded {
+                if let Some(copied) = render_expanded_path_box(ui, p, path) {
+                    copy_path = Some(copied);
+                }
+            }
             ui.add_space(8.);
             d::hairline(ui, p);
+        }
+        if let Some(key) = toggle_key {
+            self.toggle_expanded_path(key);
+        }
+        if let Some(full) = copy_path {
+            ui.ctx().copy_text(full);
+            self.set_notice("Copied full file path.", false);
         }
         if let Some(i) = remove_idx {
             self.config.allowlist.remove(i);
@@ -1980,7 +2114,15 @@ impl App {
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
                 .show(ctx, |ui| {
                     ui.label(RichText::new(&finding.name).font(d::bold(14.5)));
-                    d::note(ui, store::shorten_path(&finding.path));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(finding.path.display().to_string())
+                                .monospace()
+                                .size(11.5)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
                     if let Some(vt) = &finding.vt {
                         ui.add_space(8.);
                         render_vt_report(ui, vt, p);
@@ -2092,6 +2234,38 @@ fn render_vt_report(ui: &mut egui::Ui, vt: &VtReport, p: d::Palette) {
             );
         }
     }
+}
+
+fn render_expanded_path_box(ui: &mut egui::Ui, p: d::Palette, path: &Path) -> Option<String> {
+    let full = path.display().to_string();
+    let mut copied = None;
+    ui.add_space(4.);
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1_f32, p.hairline))
+        .corner_radius(6.)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if d::ghost_button(ui, "Copy", false).clicked() {
+                        copied = Some(full.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&full)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+        });
+    copied
 }
 
 fn file_name(path: &Path) -> String {
