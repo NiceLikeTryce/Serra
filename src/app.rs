@@ -503,38 +503,32 @@ impl App {
         total > 0 && ok == total && self.active_pillar_live_ok(pillar)
     }
 
-    fn render_top_nav(&mut self, ctx: &egui::Context, p: d::Palette) {
-        let alerts = self.findings.len();
-        egui::TopBottomPanel::top("top_nav")
-            .exact_height(38.)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.background))
-            .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                ui.painter().hline(
-                    panel_rect.x_range(),
-                    panel_rect.bottom() - 0.5,
-                    egui::Stroke::new(1.0_f32, p.hairline),
-                );
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(18.);
-                    if d::top_tab(ui, "Home", self.page == Page::Home, 0) {
-                        self.page = Page::Home;
+    fn render_header(&mut self, ctx: &egui::Context, p: d::Palette) {
+        let active_idx = match self.page {
+            Page::Home => 0,
+            Page::Shields => 1,
+            Page::Scan => 2,
+            Page::Settings => 3,
+        };
+        if let Some(clicked) = d::unified_header(
+            ctx,
+            p,
+            self.logo_small.as_ref(),
+            active_idx,
+            self.findings.len(),
+        ) {
+            match clicked {
+                0 => self.page = Page::Home,
+                1 => {
+                    self.page = Page::Shields;
+                    if !self.startup_loaded {
+                        self.refresh_startup_and_extensions();
                     }
-                    if d::top_tab(ui, "Shields", self.page == Page::Shields, 0) {
-                        self.page = Page::Shields;
-                        if !self.startup_loaded {
-                            self.refresh_startup_and_extensions();
-                        }
-                    }
-                    if d::top_tab(ui, "Scan", self.page == Page::Scan, alerts) {
-                        self.page = Page::Scan;
-                    }
-                    if d::top_tab(ui, "Settings", self.page == Page::Settings, 0) {
-                        self.page = Page::Settings;
-                    }
-                });
-            });
+                }
+                2 => self.page = Page::Scan,
+                _ => self.page = Page::Settings,
+            }
+        }
     }
 
     fn render_footer(&mut self, ctx: &egui::Context, p: d::Palette) {
@@ -543,10 +537,10 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(p.background)
+                    .fill(p.footer_bg)
                     .inner_margin(egui::Margin {
-                        left: 18,
-                        right: 28,
+                        left: 24,
+                        right: 24,
                         top: 0,
                         bottom: 0,
                     }),
@@ -554,7 +548,7 @@ impl App {
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
                 ui.painter().hline(
-                    (panel_rect.left() - 18.)..=(panel_rect.right() + 28.),
+                    (panel_rect.left() - 24.)..=(panel_rect.right() + 24.),
                     panel_rect.top() + 0.5,
                     egui::Stroke::new(1.0_f32, p.hairline),
                 );
@@ -574,8 +568,12 @@ impl App {
                     };
                     if ui
                         .add(
-                            egui::Label::new(RichText::new(status_label).size(11.5).color(p.muted))
-                                .sense(egui::Sense::click()),
+                            egui::Label::new(
+                                RichText::new(status_label)
+                                    .size(12.)
+                                    .color(p.secondary_text),
+                            )
+                            .sense(egui::Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -591,7 +589,12 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Serra v1.1.8").size(12.).color(p.muted));
+                        ui.label(
+                            RichText::new("v1.1.8")
+                                .monospace()
+                                .size(12.)
+                                .color(p.muted),
+                        );
                     });
                 });
             });
@@ -608,8 +611,9 @@ impl App {
         };
         egui::Frame::new()
             .fill(bg)
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(12, 7))
+            .corner_radius(10)
+            .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
+            .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&self.notice).size(12.5).color(fg));
@@ -620,7 +624,7 @@ impl App {
                     });
                 });
             });
-        ui.add_space(14.);
+        ui.add_space(16.);
     }
 
     fn render_home(&mut self, ui: &mut egui::Ui, p: d::Palette) {
@@ -633,22 +637,37 @@ impl App {
             && !self.config.is_paused()
             && self.findings.is_empty();
 
-        // Pure open hero — no heavy box border
-        ui.add_space(6.);
+        // Stitch Option 2: Airy editorial status header
+        ui.add_space(10.);
         ui.horizontal(|ui| {
-            d::draw_logo(ui, self.logo.as_ref(), 46.);
-            ui.add_space(10.);
             ui.vertical(|ui| {
-                let headline = if self.config.is_paused() {
-                    "Guard is paused"
+                let (eyebrow, eyebrow_ok, headline) = if self.config.is_paused() {
+                    ("GUARD PAUSED", false, "Guard is paused")
                 } else if !self.findings.is_empty() {
-                    "Alerts waiting"
+                    ("ALERTS WAITING", false, "Alerts waiting")
                 } else if all_good {
-                    "Protected"
+                    ("SYSTEM QUIET", true, "Protected")
                 } else {
-                    "Action needed"
+                    ("ATTENTION NEEDED", false, "Action needed")
                 };
-                ui.label(RichText::new(headline).font(d::bold(22.)).color(p.text));
+
+                ui.horizontal(|ui| {
+                    let dot_color = if eyebrow_ok { p.safe } else { p.warning };
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
+                    ui.label(
+                        RichText::new(eyebrow)
+                            .font(d::bold(11.5))
+                            .extra_letter_spacing(0.8)
+                            .color(dot_color),
+                    );
+                });
+
+                ui.add_space(2.);
+                ui.label(RichText::new(headline).font(d::bold(32.)).color(p.text));
+                ui.add_space(4.);
+
                 let sub = if let Some(paused) = self.config.pause_label() {
                     paused
                 } else if self.audit.total_count() == 0 {
@@ -660,7 +679,9 @@ impl App {
                         self.audit.total_count()
                     )
                 };
-                d::note(ui, sub);
+                ui.label(RichText::new(sub).size(13.5).color(p.secondary_text));
+
+                ui.add_space(2.);
                 let gm_text = match self.game_mode_app {
                     Some(app_name) => format!("Game mode on ({app_name})"),
                     None => "Game mode off".to_owned(),
@@ -672,9 +693,11 @@ impl App {
                 } else {
                     format!("Today: checked {checked} files · {blocked} blocked · {gm_text}")
                 };
-                ui.label(RichText::new(today_line).size(11.5).color(p.muted));
+                ui.label(RichText::new(today_line).size(12.).color(p.muted));
             });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+
+            ui.with_layout(egui::Layout::right_to_left(Align::BOTTOM), |ui| {
+                ui.add_space(0.);
                 if self.job.is_none() {
                     if self.config.is_paused() {
                         if d::primary(ui, "Resume").clicked() {
@@ -702,24 +725,27 @@ impl App {
                         if d::subtle_button(ui, "Quick Scan").clicked() {
                             self.start_scan(Kind::Quick, Vec::new());
                         }
-                    } else if d::primary(ui, "Quick Scan").clicked() {
+                    } else if d::primary_scan(ui, "Quick Scan").clicked() {
                         self.start_scan(Kind::Quick, Vec::new());
                     }
                 } else {
-                    ui.spinner();
-                    d::note(ui, self.job.as_deref().unwrap_or("Working..."));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        d::note(ui, self.job.as_deref().unwrap_or("Working..."));
+                    });
                 }
             });
         });
 
-        ui.add_space(14.);
+        ui.add_space(22.);
         if let Some(ev) = self.exploit_events.first().cloned() {
             let mut do_allow = false;
             let mut do_dismiss = false;
             egui::Frame::new()
                 .fill(p.warning_bg)
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .stroke(egui::Stroke::new(1.0_f32, p.warning.gamma_multiply(0.35)))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -746,68 +772,189 @@ impl App {
                 self.exploit_events.remove(0);
                 let _ = store::save(&self.root.join("exploit_events.json"), &self.exploit_events);
             }
-            ui.add_space(10.);
-        } else {
-            ui.add_space(6.);
+            ui.add_space(14.);
         }
-        d::hairline(ui, p);
 
-        // 5 flat minimalist rows separated only by whisper-thin hairlines
-        for pillar in Pillar::ALL {
-            let (ok, total) = self.audit.pillar_counts(pillar);
-            let live_ok = self.active_pillar_live_ok(pillar);
-            let fully_ok = total > 0 && ok == total && live_ok;
-            let open_for_pillar: Vec<CheckId> = self
-                .audit
-                .checks
-                .iter()
-                .filter(|c| {
-                    c.pillar == pillar
-                        && !c.secured
-                        && c.can_fix
-                        && !(c.id == CheckId::RemoteDesktopOff && self.audit.is_remote_session)
-                })
-                .map(|c| c.id)
-                .collect();
+        // Stitch Option 2: Unified rounded-12px protection shields container with sleek full-width rows
+        let mut open_pillar: Option<Pillar> = None;
+        let mut fix_batch: Option<Vec<CheckId>> = None;
 
-            ui.add_space(10.);
-            let text_max = (ui.available_width() - 165.).max(220.);
-            ui.horizontal(|ui| {
-                d::status_dot(ui, fully_ok);
-                ui.add_space(6.);
-                ui.vertical(|ui| {
-                    ui.set_max_width(text_max);
-                    ui.label(RichText::new(pillar.title()).font(d::bold(14.)).color(p.text));
-                    d::note(ui, pillar.summary());
-                });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if d::ghost_button(ui, "Open >", false).clicked() {
-                        self.pillar = pillar;
-                        self.page = Page::Shields;
-                        if !self.startup_loaded {
-                            self.refresh_startup_and_extensions();
-                        }
+        d::card_frame(p)
+            .inner_margin(egui::Margin::same(0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let total_pillars = Pillar::ALL.len();
+                for (idx, pillar) in Pillar::ALL.into_iter().enumerate() {
+                    let (ok, total) = self.audit.pillar_counts(pillar);
+                    let live_ok = self.active_pillar_live_ok(pillar);
+                    let fully_ok = total > 0 && ok == total && live_ok;
+                    let open_for_pillar: Vec<CheckId> = self
+                        .audit
+                        .checks
+                        .iter()
+                        .filter(|c| {
+                            c.pillar == pillar
+                                && !c.secured
+                                && c.can_fix
+                                && !(c.id == CheckId::RemoteDesktopOff
+                                    && self.audit.is_remote_session)
+                        })
+                        .map(|c| c.id)
+                        .collect();
+
+                    let row_h = 58.0;
+                    let row_w = ui.available_width();
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+                    let hovered = row_resp.hovered();
+
+                    // Paint subtle hover surface clipped neatly to card corners on first/last row
+                    if hovered {
+                        let cr = if idx == 0 {
+                            egui::CornerRadius {
+                                nw: 11,
+                                ne: 11,
+                                sw: 0,
+                                se: 0,
+                            }
+                        } else if idx + 1 == total_pillars {
+                            egui::CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 11,
+                                se: 11,
+                            }
+                        } else {
+                            egui::CornerRadius::ZERO
+                        };
+                        ui.painter()
+                            .rect_filled(row_rect.shrink(1.0), cr, p.surface_mid);
                     }
+
+                    // Internal 1px subtle divider between rows
+                    if idx > 0 {
+                        ui.painter().hline(
+                            (row_rect.left() + 1.)..=(row_rect.right() - 1.),
+                            row_rect.top() + 0.5,
+                            egui::Stroke::new(1.0_f32, p.hairline),
+                        );
+                    }
+
+                    // Left icon
+                    let icon_center = egui::pos2(row_rect.left() + 26., row_rect.center().y);
+                    d::draw_pillar_icon(
+                        ui.painter(),
+                        icon_center,
+                        idx,
+                        if hovered { p.text } else { p.secondary_text },
+                    );
+
+                    // Title + one-line description
+                    let text_left = row_rect.left() + 50.;
+                    let right_reserve = if !open_for_pillar.is_empty() && self.job.is_none() {
+                        126.
+                    } else {
+                        108.
+                    };
+                    let desc_max_w = (row_rect.right() - right_reserve - text_left).max(160.);
+
+                    ui.painter().text(
+                        egui::pos2(text_left, row_rect.center().y - 9.5),
+                        egui::Align2::LEFT_CENTER,
+                        pillar.title(),
+                        d::bold(14.),
+                        p.text,
+                    );
+                    let mut desc_job = egui::text::LayoutJob::single_section(
+                        pillar.summary().to_owned(),
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(12.),
+                            color: p.muted,
+                            ..Default::default()
+                        },
+                    );
+                    desc_job.wrap.max_width = desc_max_w;
+                    desc_job.wrap.max_rows = 1;
+                    desc_job.wrap.break_anywhere = false;
+                    let desc_galley = ui.painter().layout_job(desc_job);
+                    ui.painter().galley(
+                        egui::pos2(text_left, row_rect.center().y + 2.5),
+                        desc_galley,
+                        p.muted,
+                    );
+
+                    // Right side: inline Fix button (if needed) or Stitch emerald dot + Locked + chevron
+                    let mut fix_clicked = false;
                     if !open_for_pillar.is_empty() && self.job.is_none() {
-                        if d::subtle_button(ui, &format!("Fix ({})", open_for_pillar.len()))
+                        let btn_rect = egui::Rect::from_center_size(
+                            egui::pos2(row_rect.right() - 62., row_rect.center().y),
+                            egui::vec2(64., 26.),
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(btn_rect)
+                                .layout(egui::Layout::centered_and_justified(
+                                    egui::Direction::LeftToRight,
+                                )),
+                        );
+                        if d::subtle_button(&mut child, &format!("Fix ({})", open_for_pillar.len()))
                             .clicked()
                         {
-                            self.run_hardening_batch(open_for_pillar);
+                            fix_batch = Some(open_for_pillar);
+                            fix_clicked = true;
                         }
                     } else {
-                        let badge = if fully_ok {
-                            "Secured".to_string()
+                        let status_text = if fully_ok {
+                            "Locked".to_owned()
                         } else if !live_ok {
-                            "Paused".to_string()
+                            "Paused".to_owned()
                         } else {
                             format!("{ok}/{total}")
                         };
-                        d::status_pill(ui, &badge, fully_ok);
+                        let status_color = if fully_ok { p.safe } else { p.warning };
+                        let g = ui.painter().layout_no_wrap(
+                            status_text,
+                            d::bold(12.),
+                            status_color,
+                        );
+                        let text_x = row_rect.right() - 36. - g.size().x;
+                        ui.painter().circle_filled(
+                            egui::pos2(text_x - 8., row_rect.center().y),
+                            3.0,
+                            status_color,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(text_x, (row_rect.center().y - g.size().y * 0.5).round()),
+                            g,
+                            status_color,
+                        );
                     }
-                });
+
+                    // Right chevron
+                    d::draw_chevron_right(
+                        ui.painter(),
+                        egui::pos2(row_rect.right() - 18., row_rect.center().y),
+                        if hovered { p.secondary_text } else { p.muted },
+                    );
+
+                    if row_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                        && !fix_clicked
+                    {
+                        open_pillar = Some(pillar);
+                    }
+                }
             });
-            ui.add_space(10.);
-            d::hairline(ui, p);
+
+        if let Some(batch) = fix_batch {
+            self.run_hardening_batch(batch);
+        } else if let Some(pillar) = open_pillar {
+            self.pillar = pillar;
+            self.page = Page::Shields;
+            if !self.startup_loaded {
+                self.refresh_startup_and_extensions();
+            }
         }
     }
 
@@ -1469,7 +1616,7 @@ impl App {
     fn render_scan(&mut self, ui: &mut egui::Ui, p: d::Palette) {
         ui.horizontal_wrapped(|ui| {
             if self.job.is_none() {
-                if d::primary(ui, "Quick Scan").clicked() {
+                if d::primary_scan(ui, "Quick Scan").clicked() {
                     self.start_scan(Kind::Quick, Vec::new());
                 }
                 if d::subtle_button(ui, "Full Scan").clicked() {
@@ -2027,22 +2174,21 @@ impl eframe::App for App {
         ));
 
         let p = d::Palette::from_visuals(&ctx.style().visuals);
-        d::title_bar(ctx, p, self.logo_small.as_ref());
-        self.render_top_nav(ctx, p);
+        self.render_header(ctx, p);
         self.render_footer(ctx, p);
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(p.background)
-                    .inner_margin(egui::Margin::symmetric(28, 18)),
+                    .inner_margin(egui::Margin::symmetric(32, 16)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let avail = ui.available_width();
-                        let col_w = avail.min(740.);
+                        let col_w = avail.min(760.);
                         let pad = ((avail - col_w) * 0.5).max(0.);
                         ui.horizontal(|ui| {
                             if pad > 0. {
