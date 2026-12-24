@@ -1,5 +1,6 @@
-use crate::{monitor, platform};
+use crate::{monitor, platform, store};
 use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     os::windows::process::CommandExt,
@@ -9,6 +10,25 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BootImpact {
+    Heavy,
+    Medium,
+    Light,
+    Essential,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DisabledStartupItem {
+    pub name: String,
+    pub command: String,
+    pub source: String,
+    pub original_folder_path: Option<PathBuf>,
+    pub backup_folder_path: Option<PathBuf>,
+    pub registry_key: Option<String>,
+    pub task_name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct StartupItem {
     pub name: String,
@@ -17,6 +37,115 @@ pub struct StartupItem {
     pub folder_path: Option<PathBuf>,
     pub registry_key: Option<String>,
     pub task_name: Option<String>,
+}
+
+const ESSENTIAL_HINTS: &[&str] = &[
+    "serramonitor",
+    "serra",
+    "securityhealth",
+    "windows defender",
+    "msascuil",
+    "rtkaudu",
+    "realtek",
+    "nvbackend",
+    "nvcontainer",
+    "igfx",
+    "ctfmon",
+    "vanguard",
+    "vgtray",
+];
+
+const HEAVY_HINTS: &[&str] = &[
+    "steam",
+    "epicgames",
+    "epic games",
+    "eadesktop",
+    "origin",
+    "ubisoft",
+    "upc.exe",
+    "battle.net",
+    "riotclient",
+    "riot client",
+    "discord",
+    "spotify",
+    "slack",
+    "teams",
+    "msteams",
+    "zoom",
+    "skype",
+    "adobe",
+    "creative cloud",
+    "onedrive",
+    "dropbox",
+    "overwolf",
+    "razer",
+    "synapse",
+    "icue",
+    "corsair",
+    "lghub",
+    "logitech",
+    "steelseries",
+    "armoury",
+    "wallpaper",
+    "obs64",
+    "itunes",
+    "curseforge",
+    "blitz",
+    "medal",
+    "opera",
+    "chrome",
+    "msedge",
+    "edgeautolaunch",
+    "brave",
+    "gog galaxy",
+    "geforce experience",
+    "nvidia app",
+];
+
+const MEDIUM_HINTS: &[&str] = &[
+    "update",
+    "updater",
+    "helper",
+    "tray",
+    "powertoys",
+    "sharex",
+    "autohotkey",
+    "windhawk",
+    "afterburner",
+    "rtss",
+    "voicemeeter",
+    "mozilla",
+    "googleupdate",
+    "java",
+];
+
+impl StartupItem {
+    pub fn impact(&self) -> BootImpact {
+        let hay = format!(
+            "{} {}",
+            self.name.to_ascii_lowercase(),
+            self.command.to_ascii_lowercase()
+        );
+        if ESSENTIAL_HINTS.iter().any(|k| hay.contains(k)) {
+            return BootImpact::Essential;
+        }
+        if HEAVY_HINTS.iter().any(|k| hay.contains(k)) {
+            return BootImpact::Heavy;
+        }
+        if MEDIUM_HINTS.iter().any(|k| hay.contains(k)) {
+            return BootImpact::Medium;
+        }
+        BootImpact::Light
+    }
+
+    pub fn impact_label(&self) -> &'static str {
+        match self.impact() {
+            BootImpact::Heavy => "Heavy",
+            BootImpact::Medium => "Medium",
+            BootImpact::Light => "Light",
+            BootImpact::Essential => "Keep",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -149,40 +278,152 @@ pub fn list_startup_items() -> Vec<StartupItem> {
         }
     }
     items.extend(list_scheduled_tasks());
-    items.sort_by_key(|a| a.name.to_lowercase());
+    items.sort_by(|a, b| {
+        a.impact()
+            .cmp(&b.impact())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     items
 }
 
-pub fn disable_startup_item(item: &StartupItem) -> Result<String> {
-    if let Some(path) = &item.folder_path {
-        fs::remove_file(path)?;
-        return Ok(format!("Removed {} from Startup folder.", item.name));
-    }
-    if let Some(task) = &item.task_name {
+fn disabled_store_path(root: &Path) -> PathBuf {
+    root.join("disabled_startup.json")
+}
+
+pub fn list_disabled_items(root: &Path) -> Vec<DisabledStartupItem> {
+    store::read(&disabled_store_path(root)).unwrap_or_default()
+}
+
+fn save_disabled_items(root: &Path, items: &[DisabledStartupItem]) -> Result<()> {
+    store::save(&disabled_store_path(root), &items)
+}
+
+pub fn disable_with_backup(root: &Path, item: &StartupItem) -> Result<String> {
+    ensure!(
+        item.impact() != BootImpact::Essential,
+        "{} is an essential Windows or Serra item and should stay on.",
+        item.name
+    );
+    let mut backup = DisabledStartupItem {
+        name: item.name.clone(),
+        command: item.command.clone(),
+        source: item.source.clone(),
+        original_folder_path: item.folder_path.clone(),
+        backup_folder_path: None,
+        registry_key: item.registry_key.clone(),
+        task_name: item.task_name.clone(),
+    };
+
+    let msg = if let Some(path) = &item.folder_path {
+        let backup_dir = root.join("startup_backup");
+        fs::create_dir_all(&backup_dir)?;
+        let fname = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.name.clone());
+        let dest = backup_dir.join(format!("{}_{fname}", store::now()));
+        fs::rename(path, &dest).or_else(|_| {
+            fs::copy(path, &dest)?;
+            fs::remove_file(path)
+        })?;
+        backup.backup_folder_path = Some(dest);
+        format!("Turned off {} at startup (backed up for easy restore).", item.name)
+    } else if let Some(task) = &item.task_name {
         let out = Command::new("schtasks.exe")
             .args(["/Change", "/TN", task, "/DISABLE"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()?;
         ensure!(
             out.status.success(),
-            "Could not disable scheduled task {} (Administrator permission may be required).",
+            "Could not turn off scheduled task {} (Admin may be required).",
             item.name
         );
-        return Ok(format!("Disabled scheduled task {}.", item.name));
+        format!("Turned off scheduled task {} at startup.", item.name)
+    } else {
+        let key = item
+            .registry_key
+            .as_deref()
+            .unwrap_or(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run");
+        let out = platform::system("reg.exe")?
+            .args(["delete", key, "/v", &item.name, "/f"])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "Could not turn off {} at startup (Admin may be required).",
+            item.name
+        );
+        format!("Turned off {} at startup (you can restore it anytime).", item.name)
+    };
+
+    let mut list = list_disabled_items(root);
+    list.retain(|x| !(x.name.eq_ignore_ascii_case(&backup.name) && x.source == backup.source));
+    list.insert(0, backup);
+    let _ = save_disabled_items(root, &list);
+    Ok(msg)
+}
+
+pub fn restore_disabled_item(root: &Path, backup: &DisabledStartupItem) -> Result<String> {
+    if let (Some(orig), Some(saved)) = (&backup.original_folder_path, &backup.backup_folder_path) {
+        if saved.exists() {
+            if let Some(parent) = orig.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(saved, orig).or_else(|_| {
+                fs::copy(saved, orig)?;
+                fs::remove_file(saved)
+            })?;
+        }
+    } else if let Some(task) = &backup.task_name {
+        let out = Command::new("schtasks.exe")
+            .args(["/Change", "/TN", task, "/ENABLE"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "Could not restore scheduled task {} (Admin may be required).",
+            backup.name
+        );
+    } else {
+        let key = backup
+            .registry_key
+            .as_deref()
+            .unwrap_or(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run");
+        let out = platform::system("reg.exe")?
+            .args([
+                "add",
+                key,
+                "/v",
+                &backup.name,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &backup.command,
+                "/f",
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "Could not restore {} (Admin may be required).",
+            backup.name
+        );
     }
-    let key = item
-        .registry_key
-        .as_deref()
-        .unwrap_or(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run");
-    let out = platform::system("reg.exe")?
-        .args(["delete", key, "/v", &item.name, "/f"])
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "Could not remove startup entry {} (Administrator permission may be required).",
-        item.name
-    );
-    Ok(format!("Disabled Windows startup entry {}.", item.name))
+
+    let mut list = list_disabled_items(root);
+    list.retain(|x| !(x.name.eq_ignore_ascii_case(&backup.name) && x.source == backup.source));
+    let _ = save_disabled_items(root, &list);
+    Ok(format!("Restored {} to Windows startup.", backup.name))
+}
+
+pub fn boost_heavy_startup(root: &Path, items: &[StartupItem]) -> (usize, usize) {
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for item in items.iter().filter(|i| i.impact() == BootImpact::Heavy) {
+        match disable_with_backup(root, item) {
+            Ok(_) => done += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    (done, failed)
 }
 
 fn resolve_ext_name(ver_dir: &Path, raw: &str) -> String {
@@ -369,4 +610,33 @@ pub fn remove_extension(ext: &BrowserExtension) -> Result<String> {
     }
     ensure!(false, "Extension file or folder not found.");
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(name: &str, cmd: &str) -> StartupItem {
+        StartupItem {
+            name: name.into(),
+            command: cmd.into(),
+            source: "User Registry".into(),
+            folder_path: None,
+            registry_key: Some(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into()),
+            task_name: None,
+        }
+    }
+
+    #[test]
+    fn classifies_heavy_and_essential_startup_apps_cleanly() {
+        assert_eq!(mk("Discord", r"C:\Discord\Update.exe").impact(), BootImpact::Heavy);
+        assert_eq!(mk("Steam", r"C:\Steam\steam.exe -silent").impact(), BootImpact::Heavy);
+        assert_eq!(mk("SerraMonitor", r"G:\Serra.exe --watch").impact(), BootImpact::Essential);
+        assert_eq!(mk("SecurityHealth", r"C:\Windows\SecurityHealthSystray.exe").impact(), BootImpact::Essential);
+        assert_eq!(mk("MyLittleHelper", r"C:\Tools\helper.exe").impact(), BootImpact::Medium);
+        assert_eq!(mk("TinyClock", r"C:\Tools\clock.exe").impact(), BootImpact::Light);
+        assert!(BootImpact::Heavy < BootImpact::Medium);
+        assert!(BootImpact::Medium < BootImpact::Light);
+        assert!(BootImpact::Light < BootImpact::Essential);
+    }
 }

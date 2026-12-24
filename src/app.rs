@@ -6,6 +6,7 @@ use crate::{
     engine::{self, Kind},
     exploit_guard,
     hardening::{self, AuditReport, CheckId, OutdatedApp, Pillar},
+    link_check,
     monitor, network, platform, startup,
     store::{self, Appearance, Config, Finding, Health, Report, Startup, VtReport},
     updater,
@@ -42,11 +43,16 @@ enum ScanTab {
 
 enum Message {
     AuditDone(AuditReport),
-    StartupLoaded(Vec<startup::StartupItem>, Vec<startup::BrowserExtension>),
+    StartupLoaded(
+        Vec<startup::StartupItem>,
+        Vec<startup::DisabledStartupItem>,
+        Vec<startup::BrowserExtension>,
+    ),
     AppsChecked(Result<Vec<OutdatedApp>>),
     Progress(Report, PathBuf),
     Scanned(Result<Report>),
     VtScanned(Result<context::VtScanSummary>),
+    LinkChecked(Result<link_check::LinkCheckResult>),
     Done(Result<String>),
     HardeningDone(Result<String>),
 }
@@ -83,7 +89,11 @@ pub struct App {
     net: network::NetSnapshot,
     adblock_snap: adblock::AdBlockSnapshot,
     startup_items: Vec<startup::StartupItem>,
+    disabled_startup: Vec<startup::DisabledStartupItem>,
     extensions: Vec<startup::BrowserExtension>,
+    link_input: String,
+    link_busy: bool,
+    link_result: Option<link_check::LinkCheckResult>,
     exploit_running: HashSet<String>,
     exploit_events: Vec<exploit_guard::ExploitEvent>,
     exploit_input: String,
@@ -136,7 +146,11 @@ impl App {
             net: network::NetSnapshot::default(),
             adblock_snap: adblock::AdBlockSnapshot::default(),
             startup_items: Vec::new(),
+            disabled_startup: Vec::new(),
             extensions: Vec::new(),
+            link_input: String::new(),
+            link_busy: false,
+            link_result: None,
             exploit_running: HashSet::new(),
             exploit_events: Vec::new(),
             exploit_input: String::new(),
@@ -210,10 +224,28 @@ impl App {
     fn refresh_startup_and_extensions(&mut self) {
         self.startup_loaded = true;
         let tx = self.tx.clone();
+        let root = self.root.clone();
         thread::spawn(move || {
             let items = startup::list_startup_items();
+            let disabled = startup::list_disabled_items(&root);
             let exts = startup::list_browser_extensions();
-            let _ = tx.send(Message::StartupLoaded(items, exts));
+            let _ = tx.send(Message::StartupLoaded(items, disabled, exts));
+        });
+    }
+
+    fn start_link_check(&mut self) {
+        let raw = self.link_input.trim().to_owned();
+        if raw.is_empty() || self.link_busy {
+            return;
+        }
+        self.link_busy = true;
+        self.link_result = None;
+        let root = self.root.clone();
+        let vt_key = self.config.virustotal_key.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = link_check::check_link(&root, &raw, &vt_key);
+            let _ = tx.send(Message::LinkChecked(res));
         });
     }
 
@@ -390,8 +422,9 @@ impl App {
                     self.audit = report;
                     self.audit_busy = false;
                 }
-                Message::StartupLoaded(items, exts) => {
+                Message::StartupLoaded(items, disabled, exts) => {
                     self.startup_items = items;
+                    self.disabled_startup = disabled;
                     self.extensions = exts;
                 }
                 Message::AppsChecked(res) => {
@@ -437,6 +470,13 @@ impl App {
                     match res {
                         Ok(summary) => self.vt_popup = Some(summary),
                         Err(e) => self.set_notice(format!("VirusTotal error: {e}"), true),
+                    }
+                }
+                Message::LinkChecked(res) => {
+                    self.link_busy = false;
+                    match res {
+                        Ok(result) => self.link_result = Some(result),
+                        Err(e) => self.set_notice(e.to_string(), true),
                     }
                 }
                 Message::Done(res) => {
@@ -1407,59 +1447,214 @@ impl App {
         }
         d::note(ui, "Guards Desktop, Documents, and Pictures in real time.");
 
-        ui.add_space(10.);
-        ui.collapsing(
-            RichText::new(format!(
-                "Startup & scheduled tasks ({})",
-                self.startup_items.len()
-            ))
-            .font(d::bold(13.5)),
-            |ui| {
-                if self.startup_items.is_empty() {
-                    d::note(ui, "No startup items or custom scheduled tasks found.");
-                } else {
-                    let mut disable_idx = None;
-                    for (i, item) in self.startup_items.iter().take(25).enumerate() {
-                        if i > 0 {
-                            d::hairline(ui, p);
-                        }
-                        ui.add_space(4.);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{} · {}", item.name, item.source))
-                                        .font(d::bold(13.)),
-                                );
-                                let short = if item.command.len() > 74 {
-                                    format!("{}...", &item.command[..74])
+        ui.add_space(12.);
+        let heavy_count = self
+            .startup_items
+            .iter()
+            .filter(|i| i.impact() == startup::BootImpact::Heavy)
+            .count();
+
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Startup Speed Booster")
+                                .font(d::bold(14.))
+                                .color(p.text),
+                        );
+                        let summary = if heavy_count > 0 {
+                            format!(
+                                "{heavy_count} heavy app{} slowing down Windows startup · {} total",
+                                if heavy_count == 1 { "" } else { "s" },
+                                self.startup_items.len()
+                            )
+                        } else {
+                            format!(
+                                "No heavy boot-slowing apps active · {} total startup items",
+                                self.startup_items.len()
+                            )
+                        };
+                        d::note(ui, summary);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if heavy_count > 0
+                            && self.job.is_none()
+                            && d::primary(ui, &format!("Boost Startup ({heavy_count})")).clicked()
+                        {
+                            let items = self.startup_items.clone();
+                            let (done, failed) = startup::boost_heavy_startup(&self.root, &items);
+                            if done > 0 {
+                                let suffix = if failed > 0 {
+                                    format!(" ({failed} needed Admin permission)")
                                 } else {
-                                    item.command.clone()
+                                    String::new()
                                 };
-                                d::note(ui, short);
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if !item.name.eq_ignore_ascii_case("SerraMonitor")
-                                    && d::ghost_button(ui, "Disable", true).clicked()
-                                {
-                                    disable_idx = Some(i);
-                                }
-                            });
-                        });
-                        ui.add_space(4.);
-                    }
-                    if let Some(i) = disable_idx {
-                        let item = self.startup_items[i].clone();
-                        match startup::disable_startup_item(&item) {
-                            Ok(msg) => {
-                                self.set_notice(msg, false);
-                                self.refresh_startup_and_extensions();
+                                self.set_notice(
+                                    format!(
+                                        "Boosted startup! Turned off {done} heavy app{}.{suffix}",
+                                        if done == 1 { "" } else { "s" }
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.set_notice(
+                                    "Could not turn off heavy apps (try running Serra as Admin).",
+                                    true,
+                                );
                             }
-                            Err(e) => self.set_notice(e.to_string(), true),
+                            self.refresh_startup_and_extensions();
                         }
-                    }
+                    });
+                });
+
+                ui.add_space(8.);
+                ui.collapsing(
+                    RichText::new(format!(
+                        "Active startup apps & tasks ({})",
+                        self.startup_items.len()
+                    ))
+                    .font(d::bold(13.)),
+                    |ui| {
+                        if self.startup_items.is_empty() {
+                            d::note(ui, "No startup items or custom scheduled tasks found.");
+                        } else {
+                            let mut disable_idx = None;
+                            for (i, item) in self.startup_items.iter().take(30).enumerate() {
+                                if i > 0 {
+                                    d::hairline(ui, p);
+                                }
+                                ui.add_space(5.);
+                                let impact = item.impact();
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&item.name)
+                                                    .font(d::bold(13.))
+                                                    .color(p.text),
+                                            );
+                                            let (pill_bg, pill_fg) = match impact {
+                                                startup::BootImpact::Heavy => (p.tint, p.accent),
+                                                startup::BootImpact::Medium => {
+                                                    (p.warning_bg, p.warning)
+                                                }
+                                                startup::BootImpact::Light => {
+                                                    (p.hover, p.secondary_text)
+                                                }
+                                                startup::BootImpact::Essential => {
+                                                    (p.safe_bg, p.safe)
+                                                }
+                                            };
+                                            egui::Frame::new()
+                                                .fill(pill_bg)
+                                                .corner_radius(6)
+                                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(item.impact_label())
+                                                            .font(d::bold(10.5))
+                                                            .color(pill_fg),
+                                                    );
+                                                });
+                                            ui.label(
+                                                RichText::new(&item.source)
+                                                    .size(11.5)
+                                                    .color(p.muted),
+                                            );
+                                        });
+                                        let short = if item.command.len() > 68 {
+                                            format!("{}...", &item.command[..68])
+                                        } else {
+                                            item.command.clone()
+                                        };
+                                        d::note(ui, short);
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if impact != startup::BootImpact::Essential
+                                                && d::subtle_button(ui, "Turn Off").clicked()
+                                            {
+                                                disable_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(5.);
+                            }
+                            if let Some(i) = disable_idx {
+                                let item = self.startup_items[i].clone();
+                                match startup::disable_with_backup(&self.root, &item) {
+                                    Ok(msg) => {
+                                        self.set_notice(msg, false);
+                                        self.refresh_startup_and_extensions();
+                                    }
+                                    Err(e) => self.set_notice(e.to_string(), true),
+                                }
+                            }
+                        }
+                    },
+                );
+
+                if !self.disabled_startup.is_empty() {
+                    ui.add_space(6.);
+                    ui.collapsing(
+                        RichText::new(format!(
+                            "Turned off by Serra ({} · click Restore to undo)",
+                            self.disabled_startup.len()
+                        ))
+                        .font(d::bold(12.5))
+                        .color(p.secondary_text),
+                        |ui| {
+                            let mut restore_idx = None;
+                            for (i, item) in self.disabled_startup.iter().enumerate() {
+                                if i > 0 {
+                                    d::hairline(ui, p);
+                                }
+                                ui.add_space(4.);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                item.name, item.source
+                                            ))
+                                            .font(d::bold(12.5)),
+                                        );
+                                        let short = if item.command.len() > 68 {
+                                            format!("{}...", &item.command[..68])
+                                        } else {
+                                            item.command.clone()
+                                        };
+                                        d::note(ui, short);
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if d::subtle_button(ui, "Restore").clicked() {
+                                                restore_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.);
+                            }
+                            if let Some(i) = restore_idx {
+                                let item = self.disabled_startup[i].clone();
+                                match startup::restore_disabled_item(&self.root, &item) {
+                                    Ok(msg) => {
+                                        self.set_notice(msg, false);
+                                        self.refresh_startup_and_extensions();
+                                    }
+                                    Err(e) => self.set_notice(e.to_string(), true),
+                                }
+                            }
+                        },
+                    );
                 }
-            },
-        );
+            });
     }
 
     fn render_network_updates_extra(&mut self, ui: &mut egui::Ui, p: d::Palette) {
@@ -1715,6 +1910,86 @@ impl App {
         } else {
             d::note(ui, "Drop any file or folder here to scan it right away.");
         }
+
+        ui.add_space(12.);
+        // Safe Link Checker card
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Safe Link Checker")
+                        .font(d::bold(13.5))
+                        .color(p.text),
+                );
+                d::note(
+                    ui,
+                    "Paste any link from Discord, email, or a website to check it before clicking.",
+                );
+                ui.add_space(6.);
+                let mut trigger_check = false;
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 165.).max(220.);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.link_input)
+                            .hint_text("https://example.com/...")
+                            .desired_width(input_w),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        trigger_check = true;
+                    }
+                    if self.link_busy {
+                        ui.spinner();
+                        d::note(ui, "Checking...");
+                    } else {
+                        if d::subtle_button(ui, "Check Link").clicked() {
+                            trigger_check = true;
+                        }
+                        if (self.link_result.is_some() || !self.link_input.is_empty())
+                            && d::ghost_button(ui, "Clear", false).clicked()
+                        {
+                            self.link_input.clear();
+                            self.link_result = None;
+                        }
+                    }
+                });
+                if trigger_check {
+                    self.start_link_check();
+                }
+
+                if let Some(res) = &self.link_result {
+                    ui.add_space(8.);
+                    let (bg, fg) = match res.verdict {
+                        link_check::LinkVerdict::Safe => (p.safe_bg, p.safe),
+                        link_check::LinkVerdict::Caution => (p.warning_bg, p.warning),
+                        link_check::LinkVerdict::Dangerous => (p.tint, p.accent),
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&res.headline).font(d::bold(13.)).color(fg));
+                                ui.label(
+                                    RichText::new(format!("({})", res.host))
+                                        .size(11.5)
+                                        .color(p.secondary_text),
+                                );
+                            });
+                            for reason in &res.reasons {
+                                ui.label(
+                                    RichText::new(format!("· {reason}"))
+                                        .size(12.)
+                                        .color(p.text),
+                                );
+                            }
+                            if let Some(vt) = &res.vt_summary {
+                                ui.label(RichText::new(vt).size(11.5).color(p.muted));
+                            }
+                        });
+                }
+            });
 
         ui.add_space(14.);
         ui.horizontal(|ui| {

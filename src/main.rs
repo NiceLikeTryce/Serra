@@ -7,6 +7,7 @@ mod design;
 mod engine;
 mod exploit_guard;
 mod hardening;
+mod link_check;
 mod monitor;
 mod network;
 mod platform;
