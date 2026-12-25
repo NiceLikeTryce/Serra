@@ -86,6 +86,14 @@ pub struct Config {
     #[serde(default)]
     pub adblock_custom_allow: Vec<String>,
     #[serde(default)]
+    pub custom_game_mode_apps: Vec<String>,
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_hours_start: u8,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_hours_end: u8,
+    #[serde(default)]
     pub paused_until: u64,
     pub auto: bool,
     pub realtime: bool,
@@ -144,6 +152,12 @@ fn default_scan_kind() -> String {
 fn default_scan_hour() -> u32 {
     2
 }
+fn default_quiet_start() -> u8 {
+    22
+}
+fn default_quiet_end() -> u8 {
+    8
+}
 impl Config {
     pub fn is_paused(&self) -> bool {
         self.paused_until > now()
@@ -189,6 +203,10 @@ impl Config {
             adblock_adguard_upstream: true,
             adblock_custom_block: Vec::new(),
             adblock_custom_allow: Vec::new(),
+            custom_game_mode_apps: Vec::new(),
+            quiet_hours_enabled: false,
+            quiet_hours_start: default_quiet_start(),
+            quiet_hours_end: default_quiet_end(),
             paused_until: 0,
             auto: true,
             realtime: true,
@@ -231,6 +249,10 @@ pub struct Health {
     pub net_active: u64,
     #[serde(default)]
     pub net_flagged: u64,
+    #[serde(default)]
+    pub downloads_checked: u64,
+    #[serde(default)]
+    pub usb_checked: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Report {

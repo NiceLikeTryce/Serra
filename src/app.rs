@@ -98,7 +98,9 @@ pub struct App {
     exploit_events: Vec<exploit_guard::ExploitEvent>,
     exploit_input: String,
     exploit_allow_input: String,
-    game_mode_app: Option<&'static str>,
+    game_mode_app: Option<String>,
+    quiet_hours_now: bool,
+    game_mode_input: String,
     startup_loaded: bool,
 
     notice: String,
@@ -156,6 +158,8 @@ impl App {
             exploit_input: String::new(),
             exploit_allow_input: String::new(),
             game_mode_app: None,
+            quiet_hours_now: false,
+            game_mode_input: String::new(),
             startup_loaded: false,
             notice,
             failed: false,
@@ -198,7 +202,9 @@ impl App {
         self.bg_scan = engine::load_active_scan(&self.root);
         self.exploit_events = exploit_guard::load_events(&self.root);
         let procs = monitor::running_process_names();
-        self.game_mode_app = monitor::detect_game_or_stream(&procs);
+        self.game_mode_app =
+            monitor::detect_game_or_stream_with_custom(&procs, &self.config.custom_game_mode_apps);
+        self.quiet_hours_now = monitor::in_quiet_hours_now(&self.config);
         self.exploit_running =
             exploit_guard::running_protected_names(&procs, &self.config.exploit_guard_apps);
     }
@@ -601,8 +607,10 @@ impl App {
                     let status_label = if self.config.is_paused() {
                         "Guard paused · Click to resume".to_owned()
                     } else if self.monitor_live {
-                        if let Some(app_name) = self.game_mode_app {
+                        if let Some(app_name) = &self.game_mode_app {
                             format!("Live guard on · Game mode ({app_name})")
+                        } else if self.quiet_hours_now {
+                            "Live guard on · Quiet hours".to_owned()
                         } else {
                             "Live guard on".to_owned()
                         }
@@ -754,9 +762,12 @@ impl App {
                 ui.label(RichText::new(sub).size(13.5).color(p.secondary_text));
 
                 ui.add_space(2.);
-                let gm_text = match self.game_mode_app {
-                    Some(app_name) => format!("Game mode on ({app_name})"),
-                    None => "Game mode off".to_owned(),
+                let gm_text = if let Some(app_name) = &self.game_mode_app {
+                    format!("Game mode on ({app_name})")
+                } else if self.quiet_hours_now {
+                    "Quiet hours on".to_owned()
+                } else {
+                    "Game mode off".to_owned()
                 };
                 let checked = self.health.live_checked;
                 let blocked = self.health.live_blocked;
@@ -1031,6 +1042,44 @@ impl App {
     }
 
     fn render_shields(&mut self, ui: &mut egui::Ui, p: d::Palette) {
+        let open_all: Vec<CheckId> = self
+            .audit
+            .checks
+            .iter()
+            .filter(|c| {
+                c.pillar == self.pillar
+                    && !c.secured
+                    && c.can_fix
+                    && !(c.id == CheckId::RemoteDesktopOff && self.audit.is_remote_session)
+            })
+            .map(|c| c.id)
+            .collect();
+
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(self.pillar.title())
+                        .font(d::bold(24.))
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(self.pillar.summary())
+                        .size(13.)
+                        .color(p.secondary_text),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if !open_all.is_empty()
+                    && self.job.is_none()
+                    && d::primary(ui, &format!("Fix All ({})", open_all.len())).clicked()
+                {
+                    self.run_hardening_batch(open_all);
+                }
+            });
+        });
+
+        ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
             for pl in Pillar::ALL {
                 if d::segment(ui, pl.short_tab(), self.pillar == pl) {
@@ -1040,32 +1089,11 @@ impl App {
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let open: Vec<CheckId> = self
-                    .audit
-                    .checks
-                    .iter()
-                    .filter(|c| {
-                        c.pillar == self.pillar
-                            && !c.secured
-                            && c.can_fix
-                            && !(c.id == CheckId::RemoteDesktopOff && self.audit.is_remote_session)
-                    })
-                    .map(|c| c.id)
-                    .collect();
-                if !open.is_empty()
-                    && self.job.is_none()
-                    && d::primary(ui, &format!("Fix All ({})", open.len())).clicked()
-                {
-                    self.run_hardening_batch(open);
-                }
-            });
         });
 
         ui.add_space(14.);
-        d::hairline(ui, p);
 
-        // Flat check rows
+        // Stitch rounded-12px card for all security checks in this pillar
         let checks: Vec<_> = self
             .audit
             .checks
@@ -1073,55 +1101,73 @@ impl App {
             .filter(|c| c.pillar == self.pillar)
             .cloned()
             .collect();
-        for chk in &checks {
-            ui.add_space(10.);
-            let text_max = (ui.available_width() - 165.).max(220.);
-            ui.horizontal(|ui| {
-                d::status_dot(ui, chk.secured);
-                ui.add_space(6.);
-                ui.vertical(|ui| {
-                    ui.set_max_width(text_max);
-                    ui.label(RichText::new(&chk.title).font(d::bold(13.5)).color(p.text));
-                    d::note(ui, &chk.detail);
-                });
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if !chk.secured && chk.can_fix {
-                        let label = if chk.needs_admin && !self.audit.is_admin {
-                            "Fix (Admin)"
-                        } else {
-                            "Fix"
-                        };
-                        if ui
-                            .add_enabled_ui(self.job.is_none(), |ui| d::primary(ui, label))
-                            .inner
-                            .clicked()
-                        {
-                            self.run_hardening_fix(chk.id);
+        if !checks.is_empty() {
+            d::card_frame(p)
+                .inner_margin(egui::Margin::symmetric(16, 4))
+                .show(ui, |ui| {
+                    for (idx, chk) in checks.iter().enumerate() {
+                        if idx > 0 {
+                            d::hairline(ui, p);
                         }
-                    } else if chk.secured {
-                        if chk.can_revert
-                            && d::ghost_button(ui, "Undo", false).clicked()
-                            && self.job.is_none()
-                        {
-                            self.run_hardening_revert(chk.id);
-                        }
-                        d::status_pill(ui, "Secured", true);
-                    } else {
-                        d::status_pill(ui, "Review", false);
+                        ui.add_space(10.);
+                        let text_max = (ui.available_width() - 165.).max(220.);
+                        ui.horizontal(|ui| {
+                            d::status_dot(ui, chk.secured);
+                            ui.add_space(6.);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(text_max);
+                                ui.label(
+                                    RichText::new(&chk.title).font(d::bold(13.5)).color(p.text),
+                                );
+                                d::note(ui, &chk.detail);
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if !chk.secured && chk.can_fix {
+                                    let label = if chk.needs_admin && !self.audit.is_admin {
+                                        "Fix (Admin)"
+                                    } else {
+                                        "Fix"
+                                    };
+                                    if ui
+                                        .add_enabled_ui(self.job.is_none(), |ui| {
+                                            d::primary(ui, label)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        self.run_hardening_fix(chk.id);
+                                    }
+                                } else if chk.secured {
+                                    if chk.can_revert
+                                        && d::ghost_button(ui, "Undo", false).clicked()
+                                        && self.job.is_none()
+                                    {
+                                        self.run_hardening_revert(chk.id);
+                                    }
+                                    d::status_pill(ui, "Locked", true);
+                                } else {
+                                    d::status_pill(ui, "Review", false);
+                                }
+                            });
+                        });
+                        ui.add_space(10.);
                     }
                 });
-            });
-            ui.add_space(10.);
-            d::hairline(ui, p);
         }
 
-        ui.add_space(12.);
-        match self.pillar {
-            Pillar::Passwords => self.render_passwords_extra(ui, p),
-            Pillar::Scripts => self.render_scripts_extra(ui, p),
-            Pillar::WindowsLock => self.render_windows_lock_extra(ui, p),
-            Pillar::Ransomware => self.render_ransomware_extra(ui, p),
-            Pillar::NetworkUpdates => self.render_network_updates_extra(ui, p),
+        ui.add_space(14.);
+        if self.pillar == Pillar::Ransomware {
+            self.render_ransomware_extra(ui, p);
+        } else {
+            d::card_frame(p)
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| match self.pillar {
+                    Pillar::Passwords => self.render_passwords_extra(ui, p),
+                    Pillar::Scripts => self.render_scripts_extra(ui, p),
+                    Pillar::WindowsLock => self.render_windows_lock_extra(ui, p),
+                    Pillar::NetworkUpdates => self.render_network_updates_extra(ui, p),
+                    Pillar::Ransomware => {}
+                });
         }
     }
 
@@ -1432,20 +1478,24 @@ impl App {
     }
 
     fn render_ransomware_extra(&mut self, ui: &mut egui::Ui, p: d::Palette) {
-        let mut rg = self.config.ransomware_guard;
-        if ui
-            .checkbox(
-                &mut rg,
-                RichText::new("Watch personal folders for sudden mass file changes")
-                    .font(d::bold(13.5)),
-            )
-            .changed()
-        {
-            self.config.ransomware_guard = rg;
-            self.config.live_monitor = true;
-            self.save_config();
-        }
-        d::note(ui, "Guards Desktop, Documents, and Pictures in real time.");
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let mut rg = self.config.ransomware_guard;
+                if ui
+                    .checkbox(
+                        &mut rg,
+                        RichText::new("Watch personal folders for sudden mass file changes")
+                            .font(d::bold(13.5)),
+                    )
+                    .changed()
+                {
+                    self.config.ransomware_guard = rg;
+                    self.config.live_monitor = true;
+                    self.save_config();
+                }
+                d::note(ui, "Guards Desktop, Documents, and Pictures in real time.");
+            });
 
         ui.add_space(12.);
         let heavy_count = self
@@ -1841,80 +1891,94 @@ impl App {
     }
 
     fn render_scan(&mut self, ui: &mut egui::Ui, p: d::Palette) {
-        ui.horizontal_wrapped(|ui| {
-            if self.job.is_none() {
-                if d::primary_scan(ui, "Quick Scan").clicked() {
-                    self.start_scan(Kind::Quick, Vec::new());
-                }
-                if d::subtle_button(ui, "Full Scan").clicked() {
-                    self.start_scan(Kind::Complete, Vec::new());
-                }
-                if d::subtle_button(ui, "File").clicked() {
-                    if let Some(file) = rfd::FileDialog::new().pick_file() {
-                        self.start_scan(Kind::Custom, vec![file]);
-                    }
-                }
-                if d::subtle_button(ui, "Folder").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.start_scan(Kind::Custom, vec![folder]);
-                    }
-                }
-                if d::subtle_button(ui, "VirusTotal").clicked() {
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        self.start_vt_scan(files);
-                    }
-                }
-            } else {
-                ui.spinner();
-                ui.label(
-                    RichText::new(self.job.as_deref().unwrap_or("Working...")).font(d::bold(13.5)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if d::subtle_button(ui, "Stop").clicked() {
-                        self.cancel.store(true, Ordering::Release);
-                    }
-                });
-            }
-        });
-
         ui.add_space(6.);
+        ui.label(RichText::new("Scan").font(d::bold(24.)).color(p.text));
         if let Some((rep, path)) = &self.progress {
-            d::note(
-                ui,
-                format!(
+            ui.label(
+                RichText::new(format!(
                     "Checked {} files · {} alerts · {}",
                     rep.scanned,
                     rep.detected,
                     store::shorten_path(path)
-                ),
+                ))
+                .size(13.)
+                .color(p.secondary_text),
             );
         } else if let Some(active) = &self.bg_scan {
-            d::note(
-                ui,
-                format!(
+            ui.label(
+                RichText::new(format!(
                     "Background {} running ({} files checked)...",
                     active.kind, active.scanned
-                ),
+                ))
+                .size(13.)
+                .color(p.secondary_text),
             );
         } else if let Some(last) = &self.last_scan {
-            d::note(
-                ui,
-                format!(
+            ui.label(
+                RichText::new(format!(
                     "Last {}: {} files · {} alerts · {}",
                     last.kind,
                     last.scanned,
                     last.detected,
                     when(last.ended)
-                ),
+                ))
+                .size(13.)
+                .color(p.secondary_text),
             );
         } else {
-            d::note(ui, "Drop any file or folder here to scan it right away.");
+            ui.label(
+                RichText::new("Drop any file or folder onto Serra to scan it right away.")
+                    .size(13.)
+                    .color(p.secondary_text),
+            );
         }
+
+        ui.add_space(14.);
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.job.is_none() {
+                        if d::primary_scan(ui, "Quick Scan").clicked() {
+                            self.start_scan(Kind::Quick, Vec::new());
+                        }
+                        if d::subtle_button(ui, "Full Scan").clicked() {
+                            self.start_scan(Kind::Complete, Vec::new());
+                        }
+                        if d::subtle_button(ui, "File").clicked() {
+                            if let Some(file) = rfd::FileDialog::new().pick_file() {
+                                self.start_scan(Kind::Custom, vec![file]);
+                            }
+                        }
+                        if d::subtle_button(ui, "Folder").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.start_scan(Kind::Custom, vec![folder]);
+                            }
+                        }
+                        if d::subtle_button(ui, "VirusTotal").clicked() {
+                            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                self.start_vt_scan(files);
+                            }
+                        }
+                    } else {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(self.job.as_deref().unwrap_or("Working..."))
+                                .font(d::bold(13.5)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if d::subtle_button(ui, "Stop").clicked() {
+                                self.cancel.store(true, Ordering::Release);
+                            }
+                        });
+                    }
+                });
+            });
 
         ui.add_space(12.);
         // Safe Link Checker card
         d::card_frame(p)
-            .inner_margin(egui::Margin::symmetric(14, 12))
+            .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new("Safe Link Checker")
@@ -1991,38 +2055,42 @@ impl App {
                 }
             });
 
-        ui.add_space(14.);
-        ui.horizontal(|ui| {
-            if d::segment(
-                ui,
-                &format!("Alerts ({})", self.findings.len()),
-                self.scan_tab == ScanTab::Alerts,
-            ) {
-                self.scan_tab = ScanTab::Alerts;
-            }
-            if d::segment(
-                ui,
-                &format!("Quarantine ({})", self.vault.len()),
-                self.scan_tab == ScanTab::Quarantine,
-            ) {
-                self.scan_tab = ScanTab::Quarantine;
-            }
-            if d::segment(
-                ui,
-                &format!("Allowed ({})", self.config.allowlist.len()),
-                self.scan_tab == ScanTab::Allowed,
-            ) {
-                self.scan_tab = ScanTab::Allowed;
-            }
-        });
-        ui.add_space(8.);
-        d::hairline(ui, p);
+        ui.add_space(12.);
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if d::segment(
+                        ui,
+                        &format!("Alerts ({})", self.findings.len()),
+                        self.scan_tab == ScanTab::Alerts,
+                    ) {
+                        self.scan_tab = ScanTab::Alerts;
+                    }
+                    if d::segment(
+                        ui,
+                        &format!("Quarantine ({})", self.vault.len()),
+                        self.scan_tab == ScanTab::Quarantine,
+                    ) {
+                        self.scan_tab = ScanTab::Quarantine;
+                    }
+                    if d::segment(
+                        ui,
+                        &format!("Allowed ({})", self.config.allowlist.len()),
+                        self.scan_tab == ScanTab::Allowed,
+                    ) {
+                        self.scan_tab = ScanTab::Allowed;
+                    }
+                });
+                ui.add_space(8.);
+                d::hairline(ui, p);
 
-        match self.scan_tab {
-            ScanTab::Alerts => self.render_alerts_list(ui, p),
-            ScanTab::Quarantine => self.render_quarantine_list(ui, p),
-            ScanTab::Allowed => self.render_allowed_list(ui, p),
-        }
+                match self.scan_tab {
+                    ScanTab::Alerts => self.render_alerts_list(ui, p),
+                    ScanTab::Quarantine => self.render_quarantine_list(ui, p),
+                    ScanTab::Allowed => self.render_allowed_list(ui, p),
+                }
+            });
     }
 
     fn toggle_expanded_path(&mut self, key: String) {
@@ -2313,163 +2381,383 @@ impl App {
     }
 
     fn render_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: d::Palette) {
-        // Appearance
         ui.add_space(6.);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Appearance").font(d::bold(13.5)).color(p.text));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if d::segment(ui, "Light", self.config.appearance == Appearance::Light) {
-                    self.config.appearance = Appearance::Light;
-                    d::apply(ctx, Appearance::Light);
+        ui.label(RichText::new("Settings").font(d::bold(24.)).color(p.text));
+        ui.label(
+            RichText::new("Tune appearance, automatic checks, Game Mode, Quiet Hours, and updates.")
+                .size(13.)
+                .color(p.secondary_text),
+        );
+        ui.add_space(14.);
+
+        // Card 1: General
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Appearance").font(d::bold(13.5)).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if d::segment(ui, "Light", self.config.appearance == Appearance::Light) {
+                            self.config.appearance = Appearance::Light;
+                            d::apply(ctx, Appearance::Light);
+                            self.save_config();
+                        }
+                        if d::segment(ui, "Dark", self.config.appearance == Appearance::Dark) {
+                            self.config.appearance = Appearance::Dark;
+                            d::apply(ctx, Appearance::Dark);
+                            self.save_config();
+                        }
+                    });
+                });
+                ui.add_space(10.);
+                d::hairline(ui, p);
+                ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Start with Windows")
+                            .font(d::bold(13.5))
+                            .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        for (label, mode) in [
+                            ("Off", Startup::Off),
+                            ("Minimized", Startup::Minimized),
+                            ("Dashboard", Startup::Dashboard),
+                            ("Background", Startup::Background),
+                        ] {
+                            if d::segment(ui, label, self.config.startup == mode) {
+                                self.config.startup = mode;
+                                self.save_config();
+                            }
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(12.);
+
+        // Card 2: Automatic Download & USB Checks (#3)
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Automatic Checks")
+                        .font(d::bold(14.))
+                        .color(p.text),
+                );
+                d::note(
+                    ui,
+                    "Quietly checks new downloads and flash drives, and only alerts you if something is bad.",
+                );
+                ui.add_space(8.);
+
+                let mut dl = self.config.downloads;
+                if ui
+                    .checkbox(
+                        &mut dl,
+                        RichText::new("Auto-check new downloads").font(d::bold(13.)),
+                    )
+                    .changed()
+                {
+                    self.config.downloads = dl;
                     self.save_config();
                 }
-                if d::segment(ui, "Dark", self.config.appearance == Appearance::Dark) {
-                    self.config.appearance = Appearance::Dark;
-                    d::apply(ctx, Appearance::Dark);
+                if self.health.downloads_checked > 0 {
+                    d::note(
+                        ui,
+                        format!(
+                            "Checked {} new download{} silently this session.",
+                            self.health.downloads_checked,
+                            if self.health.downloads_checked == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+
+                ui.add_space(6.);
+                let mut usb = self.config.usb_guard;
+                if ui
+                    .checkbox(
+                        &mut usb,
+                        RichText::new("Auto-check USB flash drives on plug-in").font(d::bold(13.)),
+                    )
+                    .changed()
+                {
+                    self.config.usb_guard = usb;
+                    self.save_config();
+                }
+                if self.health.usb_checked > 0 {
+                    d::note(
+                        ui,
+                        format!(
+                            "Scanned {} newly plugged-in USB drive{} this session.",
+                            self.health.usb_checked,
+                            if self.health.usb_checked == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
+
+                ui.add_space(6.);
+                let mut auto = self.config.auto;
+                if ui
+                    .checkbox(
+                        &mut auto,
+                        RichText::new("Keep threat definitions updated automatically")
+                            .font(d::bold(13.)),
+                    )
+                    .changed()
+                {
+                    self.config.auto = auto;
                     self.save_config();
                 }
             });
-        });
-        ui.add_space(12.);
-        d::hairline(ui, p);
 
-        // Startup
         ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Start with Windows")
-                    .font(d::bold(13.5))
-                    .color(p.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                for (label, mode) in [
-                    ("Off", Startup::Off),
-                    ("Minimized", Startup::Minimized),
-                    ("Dashboard", Startup::Dashboard),
-                    ("Background", Startup::Background),
-                ] {
-                    if d::segment(ui, label, self.config.startup == mode) {
-                        self.config.startup = mode;
+
+        // Card 3: Custom Game Mode List & Quiet Hours (#4)
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Game Mode & Quiet Hours")
+                        .font(d::bold(14.))
+                        .color(p.text),
+                );
+                d::note(
+                    ui,
+                    "Mutes popups and holds heavy scans while your games run or during quiet hours.",
+                );
+                ui.add_space(10.);
+
+                let mut qh = self.config.quiet_hours_enabled;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut qh,
+                            RichText::new("Enable Quiet Hours").font(d::bold(13.)),
+                        )
+                        .changed()
+                    {
+                        self.config.quiet_hours_enabled = qh;
+                        self.quiet_hours_now = monitor::in_quiet_hours_now(&self.config);
                         self.save_config();
                     }
-                }
-            });
-        });
-        ui.add_space(12.);
-        d::hairline(ui, p);
-
-        // Serra App Update
-        ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Serra App Update")
-                        .font(d::bold(13.5))
-                        .color(p.text),
-                );
-                d::note(
-                    ui,
-                    format!(
-                        "Current version: v{} · Checks GitHub for newer releases",
-                        updater::CURRENT_VERSION
-                    ),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if self.job.is_none() && d::subtle_button(ui, "Update Serra").clicked() {
-                    self.start_app_update();
-                }
-            });
-        });
-        ui.add_space(12.);
-        d::hairline(ui, p);
-
-        // Threat Definitions
-        ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Threat Definitions")
-                        .font(d::bold(13.5))
-                        .color(p.text),
-                );
-                d::note(
-                    ui,
-                    format!(
-                        "{} rules · {} signatures · {}",
-                        self.update.rules,
-                        self.update.hashes,
-                        when(self.update.checked)
-                    ),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if self.job.is_none() && d::subtle_button(ui, "Update Now").clicked() {
-                    let root = self.root.clone();
-                    self.run_background_task("Updating threat definitions...", move || {
-                        let u = definitions::update(&root)?;
-                        Ok(format!(
-                            "Updated threat definitions ({} rules, {} signatures).",
-                            u.rules, u.hashes
-                        ))
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let mut end_h = self.config.quiet_hours_end;
+                        let mut start_h = self.config.quiet_hours_start;
+                        let mut changed = false;
+                        if d::ghost_button(ui, "+", false).clicked() {
+                            end_h = (end_h + 1) % 24;
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format_hour_12(end_h))
+                                .font(d::bold(12.5))
+                                .color(p.text),
+                        );
+                        if d::ghost_button(ui, "-", false).clicked() {
+                            end_h = (end_h + 23) % 24;
+                            changed = true;
+                        }
+                        d::note(ui, "to");
+                        if d::ghost_button(ui, "+", false).clicked() {
+                            start_h = (start_h + 1) % 24;
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format_hour_12(start_h))
+                                .font(d::bold(12.5))
+                                .color(p.text),
+                        );
+                        if d::ghost_button(ui, "-", false).clicked() {
+                            start_h = (start_h + 23) % 24;
+                            changed = true;
+                        }
+                        if changed {
+                            self.config.quiet_hours_start = start_h;
+                            self.config.quiet_hours_end = end_h;
+                            self.quiet_hours_now = monitor::in_quiet_hours_now(&self.config);
+                            self.save_config();
+                        }
                     });
-                }
-            });
-        });
-        ui.add_space(4.);
-        let mut auto = self.config.auto;
-        if ui.checkbox(&mut auto, "Keep definitions updated automatically").changed() {
-            self.config.auto = auto;
-            self.save_config();
-        }
-        ui.add_space(12.);
-        d::hairline(ui, p);
+                });
 
-        // VirusTotal
-        ui.add_space(12.);
-        ui.label(
-            RichText::new("VirusTotal API Key (Optional)")
-                .font(d::bold(13.5))
-                .color(p.text),
-        );
-        d::note(ui, "Double-check suspicious files across 70+ security engines.");
-        ui.add_space(6.);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.vt_key_draft)
-                    .password(true)
-                    .hint_text("Paste your VirusTotal key")
-                    .desired_width(300.),
-            );
-            if d::subtle_button(ui, "Save").clicked() {
-                self.config.virustotal_key = self.vt_key_draft.trim().to_owned();
-                self.save_config();
-                self.set_notice("Saved VirusTotal key.", false);
-            }
-        });
-        ui.add_space(12.);
-        d::hairline(ui, p);
+                ui.add_space(10.);
+                d::hairline(ui, p);
+                ui.add_space(10.);
 
-        // Context Menu
-        ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("Windows Right-Click Menu")
-                        .font(d::bold(13.5))
+                    RichText::new("Custom Game Mode Apps")
+                        .font(d::bold(13.))
                         .color(p.text),
                 );
-                d::note(ui, "Scan any file or folder straight from File Explorer.");
-            });
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if d::subtle_button(ui, "Repair Menu").clicked() {
-                    match context::install_menu() {
-                        Ok(()) => self.set_notice("Windows right-click menu updated.", false),
-                        Err(e) => self.set_notice(e.to_string(), true),
+                d::note(
+                    ui,
+                    "Major games and OBS are automatic. Add any extra app name (like tekken8.exe or vlc.exe).",
+                );
+                ui.add_space(6.);
+                let mut add_game = false;
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.game_mode_input)
+                            .hint_text("e.g. tekken8.exe or vlc.exe")
+                            .desired_width(240.),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        add_game = true;
+                    }
+                    if d::subtle_button(ui, "Add App").clicked() {
+                        add_game = true;
+                    }
+                });
+                if add_game {
+                    if let Some(norm) = exploit_guard::normalize_exe_name(&self.game_mode_input) {
+                        if !self
+                            .config
+                            .custom_game_mode_apps
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&norm))
+                        {
+                            self.config.custom_game_mode_apps.push(norm.clone());
+                            self.save_config();
+                            self.set_notice(format!("Added {norm} to Game Mode."), false);
+                        }
+                        self.game_mode_input.clear();
+                    }
+                }
+                if !self.config.custom_game_mode_apps.is_empty() {
+                    ui.add_space(6.);
+                    let mut remove_game: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, app_name) in self.config.custom_game_mode_apps.iter().enumerate() {
+                            if d::subtle_button(ui, &format!("{app_name} ×")).clicked() {
+                                remove_game = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(i) = remove_game {
+                        let removed = self.config.custom_game_mode_apps.remove(i);
+                        self.save_config();
+                        self.set_notice(format!("Removed {removed} from Game Mode."), false);
                     }
                 }
             });
-        });
+
+        ui.add_space(12.);
+
+        // Card 4: Updates & Tools
+        d::card_frame(p)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Serra App Update")
+                                .font(d::bold(13.5))
+                                .color(p.text),
+                        );
+                        d::note(
+                            ui,
+                            format!(
+                                "Current version: v{} · Checks GitHub for newer releases",
+                                updater::CURRENT_VERSION
+                            ),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if self.job.is_none() && d::subtle_button(ui, "Update Serra").clicked() {
+                            self.start_app_update();
+                        }
+                    });
+                });
+
+                ui.add_space(10.);
+                d::hairline(ui, p);
+                ui.add_space(10.);
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Threat Definitions")
+                                .font(d::bold(13.5))
+                                .color(p.text),
+                        );
+                        d::note(
+                            ui,
+                            format!(
+                                "{} rules · {} signatures · {}",
+                                self.update.rules,
+                                self.update.hashes,
+                                when(self.update.checked)
+                            ),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if self.job.is_none() && d::subtle_button(ui, "Update Now").clicked() {
+                            let root = self.root.clone();
+                            self.run_background_task("Updating threat definitions...", move || {
+                                let u = definitions::update(&root)?;
+                                Ok(format!(
+                                    "Updated threat definitions ({} rules, {} signatures).",
+                                    u.rules, u.hashes
+                                ))
+                            });
+                        }
+                    });
+                });
+
+                ui.add_space(10.);
+                d::hairline(ui, p);
+                ui.add_space(10.);
+
+                ui.label(
+                    RichText::new("VirusTotal API Key (Optional)")
+                        .font(d::bold(13.5))
+                        .color(p.text),
+                );
+                d::note(
+                    ui,
+                    "Double-check suspicious files and links across 70+ security engines.",
+                );
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vt_key_draft)
+                            .password(true)
+                            .hint_text("Paste your VirusTotal key")
+                            .desired_width(300.),
+                    );
+                    if d::subtle_button(ui, "Save").clicked() {
+                        self.config.virustotal_key = self.vt_key_draft.trim().to_owned();
+                        self.save_config();
+                        self.set_notice("Saved VirusTotal key.", false);
+                    }
+                });
+
+                ui.add_space(10.);
+                d::hairline(ui, p);
+                ui.add_space(10.);
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Windows Right-Click Menu")
+                                .font(d::bold(13.5))
+                                .color(p.text),
+                        );
+                        d::note(ui, "Scan any file or folder straight from File Explorer.");
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if d::subtle_button(ui, "Repair Menu").clicked() {
+                            match context::install_menu() {
+                                Ok(()) => {
+                                    self.set_notice("Windows right-click menu updated.", false)
+                                }
+                                Err(e) => self.set_notice(e.to_string(), true),
+                            }
+                        }
+                    });
+                });
+            });
     }
 
     fn render_popups(&mut self, ctx: &egui::Context, p: d::Palette) {
@@ -2750,6 +3038,17 @@ fn file_name(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .map(str::to_owned)
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn format_hour_12(hour: u8) -> String {
+    let h = hour % 24;
+    let (display, suffix) = match h {
+        0 => (12, "AM"),
+        1..=11 => (h, "AM"),
+        12 => (12, "PM"),
+        _ => (h - 12, "PM"),
+    };
+    format!("{display}:00 {suffix}")
 }
 
 fn when(t: u64) -> String {

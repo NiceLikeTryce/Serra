@@ -103,6 +103,8 @@ struct Counters {
     limited: AtomicU64,
     skipped: AtomicU64,
     recovered: AtomicU64,
+    downloads_checked: AtomicU64,
+    usb_checked: AtomicU64,
 }
 fn allowed(path: &Path, root: &Path, folders: &[PathBuf]) -> bool {
     !path.starts_with(root)
@@ -126,6 +128,12 @@ fn check(engine: &Engine, root: &Path, path: &Path, c: &Counters, stop: &AtomicB
     match result {
         Ok((hit, limited)) => {
             c.scans.fetch_add(1, Ordering::Relaxed);
+            if platform::download_folders()
+                .iter()
+                .any(|d| path.starts_with(d))
+            {
+                c.downloads_checked.fetch_add(1, Ordering::Relaxed);
+            }
             if limited {
                 c.limited.fetch_add(1, Ordering::Relaxed);
             }
@@ -435,6 +443,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 let current_usb: HashSet<PathBuf> =
                     platform::removable_drives().into_iter().collect();
                 for drive in current_usb.difference(&seen_usb) {
+                    c.usb_checked.fetch_add(1, Ordering::Relaxed);
                     let d = drive.clone();
                     thread::spawn(move || {
                         if let Ok(exe) = std::env::current_exe() {
@@ -449,7 +458,8 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 }
                 seen_usb = current_usb;
             }
-            if !paused && scan_due(&cfg, last_sched_scan, store::now()) {
+            let quiet_now = crate::monitor::active_quiet_status(&cfg).is_some();
+            if !paused && !quiet_now && scan_due(&cfg, last_sched_scan, store::now()) {
                 last_sched_scan = store::now();
                 let _ = store::save(&root.join("scheduled_scan.json"), &last_sched_scan);
                 let flag = if cfg.scan_schedule_kind.eq_ignore_ascii_case("Complete") {
@@ -545,6 +555,8 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 live_blocked: live_counters.blocked.load(Ordering::Relaxed),
                 net_active: net_counters.active.load(Ordering::Relaxed),
                 net_flagged: net_counters.flagged.load(Ordering::Relaxed),
+                downloads_checked: c.downloads_checked.load(Ordering::Relaxed),
+                usb_checked: c.usb_checked.load(Ordering::Relaxed),
             };
             if health != previous {
                 health.time = store::now();

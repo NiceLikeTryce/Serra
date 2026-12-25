@@ -111,6 +111,81 @@ pub(crate) fn detect_game_or_stream(procs: &HashMap<u32, String>) -> Option<&'st
     None
 }
 
+pub(crate) fn detect_game_or_stream_with_custom(
+    procs: &HashMap<u32, String>,
+    custom: &[String],
+) -> Option<String> {
+    if let Some(builtin) = detect_game_or_stream(procs) {
+        return Some(builtin.to_owned());
+    }
+    if custom.is_empty() {
+        return None;
+    }
+    for name in procs.values() {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        for entry in custom {
+            let want = entry.trim().to_ascii_lowercase();
+            if want.is_empty() {
+                continue;
+            }
+            let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
+            if lower == want || stem == want_stem {
+                let display = entry
+                    .trim()
+                    .strip_suffix(".exe")
+                    .or_else(|| entry.trim().strip_suffix(".EXE"))
+                    .unwrap_or(entry.trim());
+                return Some(display.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn in_quiet_hours_at(enabled: bool, start_hour: u8, end_hour: u8, current_hour: u8) -> bool {
+    if !enabled {
+        return false;
+    }
+    let s = start_hour % 24;
+    let e = end_hour % 24;
+    let h = current_hour % 24;
+    if s == e {
+        return false;
+    }
+    if s < e {
+        h >= s && h < e
+    } else {
+        h >= s || h < e
+    }
+}
+
+pub fn in_quiet_hours_now(cfg: &Config) -> bool {
+    use chrono::Timelike;
+    let hour = chrono::Local::now().hour() as u8;
+    in_quiet_hours_at(
+        cfg.quiet_hours_enabled,
+        cfg.quiet_hours_start,
+        cfg.quiet_hours_end,
+        hour,
+    )
+}
+
+pub fn active_game_or_stream_mode(cfg: &Config) -> Option<String> {
+    let procs = running_process_names();
+    detect_game_or_stream_with_custom(&procs, &cfg.custom_game_mode_apps)
+}
+
+pub fn active_quiet_status(cfg: &Config) -> Option<String> {
+    if let Some(app) = active_game_or_stream_mode(cfg) {
+        return Some(format!("Game mode ({app})"));
+    }
+    if in_quiet_hours_now(cfg) {
+        return Some("Quiet hours".into());
+    }
+    None
+}
+
 pub(crate) fn running_process_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
     unsafe {
@@ -351,8 +426,10 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             .collect();
         let active_pids: HashSet<u32> = pid_names.keys().copied().collect();
         seen_pids.retain(|p| active_pids.contains(p));
-        let in_game_mode = detect_game_or_stream(&pid_names).is_some();
-        tray::set_silent(in_game_mode);
+        let in_game_mode =
+            detect_game_or_stream_with_custom(&pid_names, &cfg.custom_game_mode_apps).is_some();
+        let in_quiet_hours = in_quiet_hours_now(&cfg);
+        tray::set_silent(in_game_mode || in_quiet_hours);
 
         let new_procs: Vec<ProcInfo> = current_procs
             .into_iter()
@@ -628,5 +705,24 @@ mod tests {
         procs.clear();
         procs.insert(300, "obs64.exe".into());
         assert_eq!(detect_game_or_stream(&procs), Some("OBS Studio"));
+
+        let mut custom_procs = HashMap::new();
+        custom_procs.insert(400, "Tekken8.exe".into());
+        let custom = vec!["tekken8.exe".into()];
+        assert_eq!(
+            detect_game_or_stream_with_custom(&custom_procs, &custom).as_deref(),
+            Some("tekken8")
+        );
+    }
+
+    #[test]
+    fn quiet_hours_handles_overnight_and_daytime_ranges() {
+        assert!(!in_quiet_hours_at(false, 22, 8, 23));
+        assert!(in_quiet_hours_at(true, 22, 8, 22));
+        assert!(in_quiet_hours_at(true, 22, 8, 2));
+        assert!(!in_quiet_hours_at(true, 22, 8, 8));
+        assert!(!in_quiet_hours_at(true, 22, 8, 15));
+        assert!(in_quiet_hours_at(true, 13, 17, 14));
+        assert!(!in_quiet_hours_at(true, 13, 17, 18));
     }
 }
