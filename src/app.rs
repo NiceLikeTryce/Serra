@@ -15,7 +15,7 @@ use crate::{
 use anyhow::Result;
 use eframe::egui::{self, Align, RichText, TextureHandle};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -23,7 +23,7 @@ use std::{
         Arc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +108,7 @@ pub struct App {
     vt_key_draft: String,
     poll: Instant,
     req_poll: Instant,
+    mtimes: HashMap<&'static str, Option<SystemTime>>,
     tx: Sender<Message>,
     rx: Receiver<Message>,
     job: Option<String>,
@@ -166,6 +167,7 @@ impl App {
             vt_key_draft,
             poll: Instant::now() - Duration::from_secs(10),
             req_poll: Instant::now() - Duration::from_secs(10),
+            mtimes: HashMap::new(),
             tx,
             rx,
             job: None,
@@ -187,26 +189,77 @@ impl App {
         self.failed = failed;
     }
 
+    fn mtime_changed(&mut self, key: &'static str, path: &Path) -> bool {
+        let cur = store::mtime(path);
+        match self.mtimes.get(key) {
+            Some(prev) if *prev == cur => false,
+            _ => {
+                self.mtimes.insert(key, cur);
+                true
+            }
+        }
+    }
+
     fn refresh(&mut self) {
-        self.health = store::read(&self.root.join("monitor.json")).unwrap_or_default();
         self.monitor_live =
             platform::Instance::present(&platform::Instance::monitor_name(&self.root));
-        self.update = store::read(&self.root.join("update.json")).unwrap_or_default();
-        self.last_scan = store::read(&self.root.join("last.json")).ok();
-        self.findings = store::items(&self.root.join("findings"));
-        self.findings.sort_by_key(|a| std::cmp::Reverse(a.at));
-        self.vault = store::items(&self.root.join("vault"));
-        self.vault.sort_by_key(|a| std::cmp::Reverse(a.finding.at));
-        self.net = network::load_snapshot(&self.root);
-        self.adblock_snap = adblock::load_snapshot(&self.root);
-        self.bg_scan = engine::load_active_scan(&self.root);
-        self.exploit_events = exploit_guard::load_events(&self.root);
-        let procs = monitor::running_process_names();
-        self.game_mode_app =
-            monitor::detect_game_or_stream_with_custom(&procs, &self.config.custom_game_mode_apps);
-        self.quiet_hours_now = monitor::in_quiet_hours_now(&self.config);
-        self.exploit_running =
-            exploit_guard::running_protected_names(&procs, &self.config.exploit_guard_apps);
+        let monitor_path = self.root.join("monitor.json");
+        if self.mtime_changed("monitor", &monitor_path) {
+            self.health = store::read(&monitor_path).unwrap_or_default();
+        }
+        let update_path = self.root.join("update.json");
+        if self.mtime_changed("update", &update_path) {
+            self.update = store::read(&update_path).unwrap_or_default();
+        }
+        let last_path = self.root.join("last.json");
+        if self.mtime_changed("last", &last_path) {
+            self.last_scan = store::read(&last_path).ok();
+        }
+        let findings_dir = self.root.join("findings");
+        if self.mtime_changed("findings", &findings_dir) {
+            self.findings = store::items(&findings_dir);
+            self.findings.sort_by_key(|a| std::cmp::Reverse(a.at));
+        }
+        let vault_dir = self.root.join("vault");
+        if self.mtime_changed("vault", &vault_dir) {
+            self.vault = store::items(&vault_dir);
+            self.vault.sort_by_key(|a| std::cmp::Reverse(a.finding.at));
+        }
+        let net_path = self.root.join("net_state.json");
+        if self.mtime_changed("net", &net_path) {
+            self.net = network::load_snapshot(&self.root);
+        }
+        let adblock_path = self.root.join("adblock_status.json");
+        if self.mtime_changed("adblock", &adblock_path) {
+            self.adblock_snap = adblock::load_snapshot(&self.root);
+        }
+        let active_path = self.root.join("active_scan.json");
+        if self.mtime_changed("active_scan", &active_path) || self.bg_scan.is_some() {
+            self.bg_scan = engine::load_active_scan(&self.root);
+        }
+        let exploit_path = self.root.join("exploit_events.json");
+        if self.mtime_changed("exploit_events", &exploit_path) {
+            self.exploit_events = exploit_guard::load_events(&self.root);
+        }
+
+        // Reuse background monitor's Game Mode & Quiet Hours when live; only snapshot processes when needed
+        let need_exploit_badges = self.page == Page::Shields && self.pillar == Pillar::Scripts;
+        if !self.monitor_live || need_exploit_badges {
+            let procs = monitor::running_process_names();
+            self.game_mode_app = monitor::detect_game_or_stream_with_custom(
+                &procs,
+                &self.config.custom_game_mode_apps,
+            );
+            self.quiet_hours_now = monitor::in_quiet_hours_now(&self.config);
+            if need_exploit_badges {
+                self.exploit_running =
+                    exploit_guard::running_protected_names(&procs, &self.config.exploit_guard_apps);
+            }
+        } else {
+            self.game_mode_app = self.health.game_mode_app.clone();
+            self.quiet_hours_now =
+                self.health.quiet_hours_active || monitor::in_quiet_hours_now(&self.config);
+        }
     }
 
     fn allow_blocked_app(&mut self, child_name: &str) {
@@ -506,8 +559,8 @@ impl App {
         }
     }
 
-    fn check_ui_requests(&mut self) {
-        if self.req_poll.elapsed() < Duration::from_millis(600) {
+    fn check_ui_requests(&mut self, interval: Duration) {
+        if self.req_poll.elapsed() < interval {
             return;
         }
         self.req_poll = Instant::now();
@@ -1105,6 +1158,7 @@ impl App {
             d::card_frame(p)
                 .inner_margin(egui::Margin::symmetric(16, 4))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     for (idx, chk) in checks.iter().enumerate() {
                         if idx > 0 {
                             d::hairline(ui, p);
@@ -1161,12 +1215,15 @@ impl App {
         } else {
             d::card_frame(p)
                 .inner_margin(egui::Margin::symmetric(16, 14))
-                .show(ui, |ui| match self.pillar {
-                    Pillar::Passwords => self.render_passwords_extra(ui, p),
-                    Pillar::Scripts => self.render_scripts_extra(ui, p),
-                    Pillar::WindowsLock => self.render_windows_lock_extra(ui, p),
-                    Pillar::NetworkUpdates => self.render_network_updates_extra(ui, p),
-                    Pillar::Ransomware => {}
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match self.pillar {
+                        Pillar::Passwords => self.render_passwords_extra(ui, p),
+                        Pillar::Scripts => self.render_scripts_extra(ui, p),
+                        Pillar::WindowsLock => self.render_windows_lock_extra(ui, p),
+                        Pillar::NetworkUpdates => self.render_network_updates_extra(ui, p),
+                        Pillar::Ransomware => {}
+                    }
                 });
         }
     }
@@ -1481,6 +1538,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let mut rg = self.config.ransomware_guard;
                 if ui
                     .checkbox(
@@ -1507,6 +1565,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
@@ -1937,6 +1996,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     if self.job.is_none() {
                         if d::primary_scan(ui, "Quick Scan").clicked() {
@@ -1980,6 +2040,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Safe Link Checker")
                         .font(d::bold(13.5))
@@ -1992,7 +2053,9 @@ impl App {
                 ui.add_space(6.);
                 let mut trigger_check = false;
                 ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 165.).max(220.);
+                    let has_clear = self.link_result.is_some() || !self.link_input.is_empty();
+                    let right_reserve = if has_clear { 172. } else { 112. };
+                    let input_w = (ui.available_width() - right_reserve).max(220.);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.link_input)
                             .hint_text("https://example.com/...")
@@ -2059,6 +2122,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if d::segment(
                         ui,
@@ -2394,6 +2458,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Appearance").font(d::bold(13.5)).color(p.text));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -2440,6 +2505,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Automatic Checks")
                         .font(d::bold(14.))
@@ -2517,6 +2583,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("Game Mode & Quiet Hours")
                         .font(d::bold(14.))
@@ -2648,6 +2715,7 @@ impl App {
         d::card_frame(p)
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
@@ -2919,20 +2987,42 @@ impl eframe::App for App {
         }
         self.corners.apply(ctx.pixels_per_point());
         self.pump_messages();
-        self.check_ui_requests();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let busy = self.job.is_some()
+            || self.audit_busy
+            || self.apps_busy
+            || self.link_busy
+            || self.bg_scan.is_some();
+
+        let req_interval = if minimized && !busy {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(600)
+        };
+        self.check_ui_requests(req_interval);
         self.handle_dropped_files(ctx);
 
-        if self.poll.elapsed() >= Duration::from_secs(3) {
+        let poll_interval = if busy {
+            Duration::from_secs(2)
+        } else if !focused {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(3)
+        };
+        if !(minimized && !busy) && self.poll.elapsed() >= poll_interval {
             self.refresh();
             self.poll = Instant::now();
         }
-        ctx.request_repaint_after(Duration::from_millis(
-            if self.job.is_some() || self.audit_busy || self.apps_busy {
-                120
-            } else {
-                900
-            },
-        ));
+        ctx.request_repaint_after(if busy {
+            Duration::from_millis(120)
+        } else if minimized {
+            Duration::from_secs(5)
+        } else if !focused {
+            Duration::from_millis(2500)
+        } else {
+            Duration::from_millis(1500)
+        });
 
         let p = d::Palette::from_visuals(&ctx.style().visuals);
         self.render_header(ctx, p);

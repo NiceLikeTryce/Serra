@@ -91,6 +91,9 @@ impl Bundle {
     }
     pub fn install(mut self, path: &Path) -> Result<()> {
         self.checksum = self.checksum();
+        if let Some(root) = path.parent() {
+            let _ = store::save_ephemeral(&root.join("bad_ips.json"), &self.bad_ips);
+        }
         store::save(path, &self)
     }
 }
@@ -388,4 +391,25 @@ pub fn load(root: &Path) -> Result<Bundle> {
         "Local definition cache failed verification. Check for updates."
     );
     Ok(b)
+}
+
+pub fn load_bad_ips(root: &Path) -> Vec<String> {
+    let defs_path = root.join("definitions.json");
+    let cache_path = root.join("bad_ips.json");
+    let defs_mtime = store::mtime(&defs_path);
+    let cache_mtime = store::mtime(&cache_path);
+    if let (Some(cm), Some(dm)) = (cache_mtime, defs_mtime) {
+        if cm >= dm {
+            if let Ok(ips) = store::read::<Vec<String>>(&cache_path) {
+                return ips;
+            }
+        }
+    } else if defs_mtime.is_none() {
+        return Vec::new();
+    }
+    if let Ok(bundle) = load(root) {
+        let _ = store::save_ephemeral(&cache_path, &bundle.bad_ips);
+        return bundle.bad_ips;
+    }
+    Vec::new()
 }

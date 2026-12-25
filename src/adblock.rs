@@ -109,13 +109,13 @@ pub enum AdBlockMode {
     AdGuardDns,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockedEvent {
     pub at: u64,
     pub domain: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AdBlockSnapshot {
     pub running: bool,
@@ -304,14 +304,13 @@ pub struct AdBlockState {
 }
 
 impl AdBlockState {
-    pub fn new(root: &Path, custom_block: &[String], custom_allow: &[String], adguard_up: bool) -> Arc<Self> {
-        let rules = BlockRules::load(root, custom_block, custom_allow);
+    pub fn new_lazy(adguard_up: bool) -> Arc<Self> {
         Arc::new(Self {
             running: AtomicBool::new(false),
             blocked_count: AtomicU64::new(0),
             allowed_count: AtomicU64::new(0),
             use_adguard_upstream: AtomicBool::new(adguard_up),
-            rules: RwLock::new(rules),
+            rules: RwLock::new(BlockRules::default()),
             recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT)),
             status: Mutex::new("Stopped".to_string()),
             stop: AtomicBool::new(false),
@@ -322,6 +321,14 @@ impl AdBlockState {
         let next = BlockRules::load(root, custom_block, custom_allow);
         if let Ok(mut guard) = self.rules.write() {
             *guard = next;
+        }
+    }
+
+    pub fn clear_rules(&self) {
+        if let Ok(mut guard) = self.rules.write() {
+            if !guard.blocked.is_empty() || !guard.allowed.is_empty() {
+                *guard = BlockRules::default();
+            }
         }
     }
 
@@ -354,8 +361,12 @@ impl AdBlockState {
         }
     }
 
-    pub fn save_snapshot(&self, root: &Path) {
-        let _ = store::save(&root.join("adblock_status.json"), &self.snapshot());
+    pub fn save_snapshot(&self, root: &Path, last: &mut Option<AdBlockSnapshot>) {
+        let snap = self.snapshot();
+        if last.as_ref() != Some(&snap) {
+            let _ = store::save_ephemeral(&root.join("adblock_status.json"), &snap);
+            *last = Some(snap);
+        }
     }
 
     pub fn start(self: &Arc<Self>) -> Result<String> {
@@ -401,6 +412,48 @@ impl AdBlockState {
         }
         let state = Arc::clone(self);
         thread::spawn(move || {
+            let (fwd_tx, fwd_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, std::net::SocketAddr)>(128);
+            let fwd_rx = Arc::new(Mutex::new(fwd_rx));
+            for _ in 0..4 {
+                let rx = Arc::clone(&fwd_rx);
+                let st = Arc::clone(&state);
+                let reply_sock = socket.try_clone().ok();
+                thread::spawn(move || {
+                    let upstream_sock = UdpSocket::bind("0.0.0.0:0").ok();
+                    if let Some(s) = &upstream_sock {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(1600)));
+                    }
+                    let mut out = [0u8; 4096];
+                    loop {
+                        let item = {
+                            let Ok(guard) = rx.lock() else { break };
+                            guard.recv().ok()
+                        };
+                        let Some((pkt, peer)) = item else { break };
+                        let upstream = if st.use_adguard_upstream.load(Ordering::Relaxed) {
+                            format!("{ADGUARD_PRIMARY}:53")
+                        } else {
+                            format!("{CLOUDFLARE_PRIMARY}:53")
+                        };
+                        let reply = upstream_sock
+                            .as_ref()
+                            .and_then(|s| forward_dns_on(s, &pkt, &upstream, &mut out))
+                            .or_else(|| {
+                                upstream_sock.as_ref().and_then(|s| {
+                                    forward_dns_on(
+                                        s,
+                                        &pkt,
+                                        &format!("{CLOUDFLARE_PRIMARY}:53"),
+                                        &mut out,
+                                    )
+                                })
+                            });
+                        if let (Some(rep), Some(rs)) = (reply, reply_sock.as_ref()) {
+                            let _ = rs.send_to(&rep, peer);
+                        }
+                    }
+                });
+            }
             let mut buf = [0u8; 2048];
             while !state.stop.load(Ordering::Relaxed) {
                 let Ok((len, peer)) = socket.recv_from(&mut buf) else {
@@ -430,17 +483,9 @@ impl AdBlockState {
                     }
                 }
                 state.allowed_count.fetch_add(1, Ordering::Relaxed);
-                let upstream = if state.use_adguard_upstream.load(Ordering::Relaxed) {
-                    format!("{ADGUARD_PRIMARY}:53")
-                } else {
-                    format!("{CLOUDFLARE_PRIMARY}:53")
-                };
-                if let Some(reply) = forward_dns(packet, &upstream)
-                    .or_else(|| forward_dns(packet, &format!("{CLOUDFLARE_PRIMARY}:53")))
-                {
-                    let _ = socket.send_to(&reply, peer);
-                }
+                let _ = fwd_tx.try_send((packet.to_vec(), peer));
             }
+            drop(fwd_tx);
             state.running.store(false, Ordering::Relaxed);
             if let Ok(mut s) = state.status.lock() {
                 *s = "Stopped".to_string();
@@ -454,12 +499,9 @@ impl AdBlockState {
     }
 }
 
-fn forward_dns(packet: &[u8], upstream: &str) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_read_timeout(Some(Duration::from_millis(1800))).ok()?;
+fn forward_dns_on(sock: &UdpSocket, packet: &[u8], upstream: &str, out: &mut [u8]) -> Option<Vec<u8>> {
     sock.send_to(packet, upstream).ok()?;
-    let mut out = [0u8; 4096];
-    let (n, _) = sock.recv_from(&mut out).ok()?;
+    let (n, _) = sock.recv_from(out).ok()?;
     Some(out[..n].to_vec())
 }
 

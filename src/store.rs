@@ -27,6 +27,38 @@ pub fn save<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     tmp.persist(p)?;
     Ok(())
 }
+pub fn save_ephemeral<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    let dir = p.parent().context("Missing parent folder")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, v)?;
+    tmp.flush()?;
+    tmp.persist(p)?;
+    Ok(())
+}
+pub fn mtime(p: &Path) -> Option<SystemTime> {
+    fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+#[derive(Default)]
+pub struct ConfigCache {
+    mtime: Option<SystemTime>,
+    cached: Option<Config>,
+}
+impl ConfigCache {
+    pub fn load(&mut self, root: &Path) -> Result<Config> {
+        let path = root.join("settings.json");
+        let cur_mtime = mtime(&path);
+        if let Some(cfg) = &self.cached {
+            if self.mtime == cur_mtime {
+                return Ok(cfg.clone());
+            }
+        }
+        let cfg = Config::load(root)?;
+        self.mtime = cur_mtime;
+        self.cached = Some(cfg.clone());
+        Ok(cfg)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -253,6 +285,10 @@ pub struct Health {
     pub downloads_checked: u64,
     #[serde(default)]
     pub usb_checked: u64,
+    #[serde(default)]
+    pub game_mode_app: Option<String>,
+    #[serde(default)]
+    pub quiet_hours_active: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Report {

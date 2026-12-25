@@ -1,13 +1,13 @@
 use crate::{
     definitions, monitor, platform,
-    store::{self, Config, Finding},
+    store::{self, ConfigCache, Finding},
     tray,
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -33,7 +33,7 @@ pub struct NetCounters {
     pub flagged: AtomicU64,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct NetConnection {
     pub pid: u32,
@@ -252,13 +252,16 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
     let mut rules: Vec<IpRule> = Vec::new();
     let mut def_ver: Option<SystemTime> = None;
     let mut alerted: HashSet<(u32, String)> = HashSet::new();
+    let mut cfg_cache = ConfigCache::default();
+    let mut pid_paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
+    let mut last_saved: Option<(Vec<NetConnection>, u64)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_secs(4));
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(cfg) = Config::load(&root) else {
+        let Ok(cfg) = cfg_cache.load(&root) else {
             continue;
         };
         if !cfg.network_monitor || cfg.is_paused() {
@@ -266,18 +269,18 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
         }
         if let Ok(v) = fs::metadata(root.join("definitions.json")).and_then(|m| m.modified()) {
             if def_ver != Some(v) {
-                if let Ok(bundle) = definitions::load(&root) {
-                    rules = bundle
-                        .bad_ips
-                        .iter()
-                        .filter_map(|s| IpRule::parse(s))
-                        .collect();
-                    def_ver = Some(v);
-                }
+                rules = definitions::load_bad_ips(&root)
+                    .iter()
+                    .filter_map(|s| IpRule::parse(s))
+                    .collect();
+                def_ver = Some(v);
             }
         }
 
         let raw = active_tcp_ipv4();
+        let active_pids: HashSet<u32> = raw.iter().map(|(pid, _, _)| *pid).collect();
+        pid_paths.retain(|pid, _| active_pids.contains(pid));
+
         let mut seen = HashSet::new();
         let mut list = Vec::new();
         for (pid, ip, port) in raw {
@@ -285,7 +288,10 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
             if !seen.insert((pid, ip_str.clone(), port)) {
                 continue;
             }
-            let path = monitor::process_image(pid);
+            let path = pid_paths
+                .entry(pid)
+                .or_insert_with(|| monitor::process_image(pid))
+                .clone();
             if let Some(p) = path.as_ref() {
                 if cfg.is_allowed(p) {
                     continue;
@@ -343,13 +349,18 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
                 .then_with(|| a.app.cmp(&b.app))
         });
         list.truncate(120);
+        let flagged_total = counters.flagged.load(Ordering::Relaxed);
         counters.active.store(list.len() as u64, Ordering::Relaxed);
-        let snap = NetSnapshot {
-            updated: store::now(),
-            connections: list,
-            flagged_total: counters.flagged.load(Ordering::Relaxed),
-        };
-        let _ = store::save(&root.join("net_state.json"), &snap);
+        let state_key = (list, flagged_total);
+        if last_saved.as_ref() != Some(&state_key) {
+            let snap = NetSnapshot {
+                updated: store::now(),
+                connections: state_key.0.clone(),
+                flagged_total,
+            };
+            let _ = store::save_ephemeral(&root.join("net_state.json"), &snap);
+            last_saved = Some(state_key);
+        }
     }
 }
 

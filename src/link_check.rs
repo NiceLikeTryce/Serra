@@ -309,30 +309,29 @@ pub fn check_link(root: &Path, raw_input: &str, vt_key: &str) -> Result<LinkChec
         reasons.push("Listed in Serra's ad, tracker, and bad-domain blocklist.".into());
     }
 
-    // Check resolved IPs against Serra's threat feed bad_ips
-    if let Ok(bundle) = definitions::load(root) {
-        if !bundle.bad_ips.is_empty() {
-            let bad_set: HashSet<&str> = bundle.bad_ips.iter().map(String::as_str).collect();
-            let mut matched_ip = None;
-            if is_ip {
-                if bad_set.contains(host.as_str()) {
-                    matched_ip = Some(host.clone());
-                }
-            } else if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
-                for a in addrs {
-                    let ip_s = a.ip().to_string();
-                    if bad_set.contains(ip_s.as_str()) {
-                        matched_ip = Some(ip_s);
-                        break;
-                    }
+    // Check resolved IPs against Serra's lightweight bad-IP sidecar cache
+    let bad_ips = definitions::load_bad_ips(root);
+    if !bad_ips.is_empty() {
+        let bad_set: HashSet<&str> = bad_ips.iter().map(String::as_str).collect();
+        let mut matched_ip = None;
+        if is_ip {
+            if bad_set.contains(host.as_str()) {
+                matched_ip = Some(host.clone());
+            }
+        } else if let Ok(addrs) = (host.as_str(), 443).to_socket_addrs() {
+            for a in addrs {
+                let ip_s = a.ip().to_string();
+                if bad_set.contains(ip_s.as_str()) {
+                    matched_ip = Some(ip_s);
+                    break;
                 }
             }
-            if let Some(bad) = matched_ip {
-                danger_score += 4;
-                reasons.push(format!(
-                    "Points to a known malicious server ({bad}) in Serra's threat database."
-                ));
-            }
+        }
+        if let Some(bad) = matched_ip {
+            danger_score += 4;
+            reasons.push(format!(
+                "Points to a known malicious server ({bad}) in Serra's threat database."
+            ));
         }
     }
 

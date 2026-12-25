@@ -1,9 +1,9 @@
 use crate::{
-    adblock::{self, AdBlockMode, AdBlockState},
+    adblock::{self, AdBlockMode, AdBlockSnapshot, AdBlockState},
     definitions::{self, Update},
-    engine::Engine,
+    engine::{Engine, SharedEngine},
     platform,
-    store::{self, Config, Health, ScanSchedule, UpdateSchedule},
+    store::{self, Config, ConfigCache, Health, ScanSchedule, UpdateSchedule},
     vault,
 };
 use anyhow::Result;
@@ -113,47 +113,70 @@ fn allowed(path: &Path, root: &Path, folders: &[PathBuf]) -> bool {
             .ancestors()
             .any(|p| fs::symlink_metadata(p).is_ok_and(|m| platform::reparse(&m)))
 }
-fn check(engine: &Engine, root: &Path, path: &Path, c: &Counters, stop: &AtomicBool) {
+struct ScanCtx<'a> {
+    engine: &'a Engine,
+    scanner: &'a boreal::Scanner,
+    read_buf: &'a mut [u8],
+    clean_cache: &'a mut HashMap<(PathBuf, u64, SystemTime), ()>,
+    root: &'a Path,
+    counters: &'a Counters,
+    stop: &'a AtomicBool,
+}
+
+fn check(ctx: &mut ScanCtx<'_>, path: &Path) {
     if !path.is_file() {
         return;
     }
-    let mut result = engine.file(path, "Real-time", stop);
+    let cache_key = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|mt| (path.to_path_buf(), m.len(), mt)));
+    if let Some(key) = cache_key.as_ref() {
+        if ctx.clean_cache.contains_key(key) {
+            return;
+        }
+    }
+    let mut result = ctx
+        .engine
+        .file_with_scanner(ctx.scanner, ctx.read_buf, path, "Real-time", ctx.stop);
     for delay in [250, 700, 1600] {
-        if result.is_ok() || !path.exists() || stop.load(Ordering::Relaxed) {
+        if result.is_ok() || !path.exists() || ctx.stop.load(Ordering::Relaxed) {
             break;
         }
         thread::sleep(Duration::from_millis(delay));
-        result = engine.file(path, "Real-time", stop);
+        result = ctx
+            .engine
+            .file_with_scanner(ctx.scanner, ctx.read_buf, path, "Real-time", ctx.stop);
     }
     match result {
-        Ok((hit, limited)) => {
-            c.scans.fetch_add(1, Ordering::Relaxed);
+        Ok((hit, _, limited)) => {
+            ctx.counters.scans.fetch_add(1, Ordering::Relaxed);
             if platform::download_folders()
                 .iter()
                 .any(|d| path.starts_with(d))
             {
-                c.downloads_checked.fetch_add(1, Ordering::Relaxed);
+                ctx.counters.downloads_checked.fetch_add(1, Ordering::Relaxed);
             }
             if limited {
-                c.limited.fetch_add(1, Ordering::Relaxed);
+                ctx.counters.limited.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(mut f) = hit {
-                if f.confirmed && vault::user_restored(root, &f) {
+                if f.confirmed && vault::user_restored(ctx.root, &f) {
                     return;
                 }
-                let first = !root
+                let first = !ctx
+                    .root
                     .join("findings")
                     .join(format!("{}.json", f.id()))
                     .exists();
-                if f.save(root).is_err() {
-                    c.skipped.fetch_add(1, Ordering::Relaxed);
+                if f.save(ctx.root).is_err() {
+                    ctx.counters.skipped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 let mut isolated = false;
                 if f.confirmed {
-                    if let Err(e) = vault::isolate(root, &f) {
+                    if let Err(e) = vault::isolate(ctx.root, &f) {
                         f.detail = e.to_string();
-                        let _ = f.save(root);
+                        let _ = f.save(ctx.root);
                     } else {
                         isolated = true
                     }
@@ -161,54 +184,72 @@ fn check(engine: &Engine, root: &Path, path: &Path, c: &Counters, stop: &AtomicB
                 if first {
                     crate::tray::alert(isolated);
                 }
+            } else if !limited {
+                if let Some(key) = cache_key {
+                    if ctx.clean_cache.len() > 8192 {
+                        ctx.clean_cache.clear();
+                    }
+                    ctx.clean_cache.insert(key, ());
+                }
             }
         }
         Err(_) => {
-            if path.exists() && !stop.load(Ordering::Relaxed) {
-                c.skipped.fetch_add(1, Ordering::Relaxed);
+            if path.exists() && !ctx.stop.load(Ordering::Relaxed) {
+                ctx.counters.skipped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 }
-fn scan_worker(
+
+struct WorkerArgs {
     root: PathBuf,
     rx: mpsc::Receiver<Job>,
     c: Arc<Counters>,
     stop: Arc<AtomicBool>,
     sweeping: Arc<AtomicBool>,
     errors: mpsc::Sender<String>,
+    shared_engine: Arc<SharedEngine>,
     volumes: fn() -> Vec<PathBuf>,
-) {
-    let mut current = None;
-    let mut version = None;
-    let mut last = Instant::now();
+}
+
+fn scan_worker(args: WorkerArgs) {
+    let WorkerArgs {
+        root,
+        rx,
+        c,
+        stop,
+        sweeping,
+        errors,
+        shared_engine,
+        volumes,
+    } = args;
+    let mut cfg_cache = ConfigCache::default();
+    let mut clean_cache: HashMap<(PathBuf, u64, SystemTime), ()> = HashMap::new();
+    let mut last_defs: Option<SystemTime> = None;
+    let mut read_buf = vec![0u8; 128 * 1024];
     loop {
         let job = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(v) => v,
             Err(RecvTimeoutError::Disconnected) => return,
-            Err(_) => {
-                if last.elapsed() > Duration::from_secs(45) {
-                    current = None;
-                }
-                continue;
-            }
+            Err(_) => continue,
         };
         let sweep = matches!(job, Job::Sweep(..));
         let outcome = (|| -> Result<()> {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let cfg = Config::load(&root)?;
+            let cfg = cfg_cache.load(&root)?;
             if !cfg.realtime {
                 return Ok(());
             }
-            let v = fs::metadata(root.join("definitions.json"))?.modified()?;
-            if current.is_none() || version != Some(v) {
-                current = Some(Engine::open(&root)?);
-                let _ = errors.send(String::new());
-                version = Some(v)
+            let defs_mtime = store::mtime(&root.join("definitions.json"));
+            if defs_mtime != last_defs {
+                clean_cache.clear();
+                last_defs = defs_mtime;
             }
-            let engine = current.as_ref().unwrap();
+            let engine = shared_engine.get(&root)?;
+            let scanner = engine.clone_scanner();
+            let _ = errors.send(String::new());
             let mut scope = cfg.folders.clone();
             if cfg.downloads {
                 scope.extend(volumes());
@@ -220,6 +261,15 @@ fn scan_worker(
             let paths = match job {
                 Job::Path(p) => vec![p],
                 Job::Sweep(p, _) => p,
+            };
+            let mut ctx = ScanCtx {
+                engine: &engine,
+                scanner: &scanner,
+                read_buf: &mut read_buf,
+                clean_cache: &mut clean_cache,
+                root: &root,
+                counters: &c,
+                stop: &stop,
             };
             for path in paths {
                 if !allowed(&path, &root, &scope) || cfg.is_allowed(&path) {
@@ -252,7 +302,7 @@ fn scan_worker(
                                             || marked(e.path())
                                     }) =>
                             {
-                                check(engine, &root, e.path(), &c, &stop)
+                                check(&mut ctx, e.path())
                             }
                             Err(_) => {
                                 c.skipped.fetch_add(1, Ordering::Relaxed);
@@ -261,7 +311,7 @@ fn scan_worker(
                         }
                     }
                 } else {
-                    check(engine, &root, &path, &c, &stop)
+                    check(&mut ctx, &path)
                 }
             }
             if sweep {
@@ -276,7 +326,6 @@ fn scan_worker(
         if sweep {
             sweeping.store(false, Ordering::Release);
         }
-        last = Instant::now();
     }
 }
 pub fn run(root: &Path) -> Result<()> {
@@ -322,21 +371,36 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
     let live_stop = Arc::new(AtomicBool::new(false));
     let live_counters = Arc::new(crate::monitor::LiveCounters::default());
     let net_counters = Arc::new(crate::network::NetCounters::default());
+    let shared_engine = Arc::new(SharedEngine::default());
     let sweeping = Arc::new(AtomicBool::new(false));
     {
-        let (root, c, stop, sweep) = (root.to_owned(), c.clone(), stop.clone(), sweeping.clone());
-        thread::spawn(move || scan_worker(root, rx, c, stop, sweep, error_tx, volumes));
+        let args = WorkerArgs {
+            root: root.to_owned(),
+            rx,
+            c: c.clone(),
+            stop: stop.clone(),
+            sweeping: sweeping.clone(),
+            errors: error_tx,
+            shared_engine: shared_engine.clone(),
+            volumes,
+        };
+        thread::spawn(move || scan_worker(args));
     }
     {
-        let (root, live_stop, live_counters) =
-            (root.to_owned(), live_stop.clone(), live_counters.clone());
-        thread::spawn(move || crate::monitor::run(root, live_stop, live_counters));
+        let (root, live_stop, live_counters, shared) = (
+            root.to_owned(),
+            live_stop.clone(),
+            live_counters.clone(),
+            shared_engine.clone(),
+        );
+        thread::spawn(move || crate::monitor::run(root, live_stop, live_counters, shared));
     }
     {
         let (root, net_stop, net_counters) =
             (root.to_owned(), live_stop.clone(), net_counters.clone());
         thread::spawn(move || crate::network::run(root, net_stop, net_counters));
     }
+    let mut cfg_cache = ConfigCache::default();
     let mut watched = HashSet::new();
     let mut pending = HashMap::new();
     let mut next = Instant::now();
@@ -354,27 +418,20 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
     let mut burst_start = Instant::now();
     let mut burst_paths: HashSet<PathBuf> = HashSet::new();
     let mut last_burst_alert: Option<Instant> = None;
-    let init_cfg = Config::load(root).unwrap_or_else(|_| Config::initial());
-    let adblock_state = AdBlockState::new(
-        root,
-        &init_cfg.adblock_custom_block,
-        &init_cfg.adblock_custom_allow,
-        init_cfg.adblock_adguard_upstream,
-    );
+    let init_cfg = cfg_cache.load(root).unwrap_or_else(|_| Config::initial());
+    let adblock_state = AdBlockState::new_lazy(init_cfg.adblock_adguard_upstream);
     let adblock_updating = Arc::new(AtomicBool::new(false));
-    let mut last_adblock_rules = (
-        init_cfg.adblock_custom_block.clone(),
-        init_cfg.adblock_custom_allow.clone(),
-        fs::metadata(adblock::blocklist_file(root))
-            .and_then(|m| m.modified())
-            .ok(),
-    );
+    let mut adblock_rules_loaded = false;
+    let mut last_adblock_rules: Option<(Vec<String>, Vec<String>, Option<SystemTime>)> = None;
+    let mut last_adblock_snap: Option<AdBlockSnapshot> = None;
     let mut last_adblock_mode = AdBlockMode::Off;
+    let mut last_update_mtime: Option<SystemTime> = None;
+    let mut cached_update = Update::default();
     let started = SystemTime::now();
     let mut sweep_start = started;
     loop {
         if Instant::now() >= next {
-            let cfg = Config::load(root)?;
+            let cfg = cfg_cache.load(root)?;
             paused = cfg.is_paused();
             live_enabled = cfg.live_monitor && !paused;
             cfg_ransomware_guard = cfg.ransomware_guard && !paused;
@@ -395,23 +452,22 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
             adblock_state
                 .use_adguard_upstream
                 .store(cfg.adblock_adguard_upstream, Ordering::Relaxed);
-            let current_hosts_mtime = fs::metadata(adblock::blocklist_file(root))
-                .and_then(|m| m.modified())
-                .ok();
-            let rules_sig = (
-                cfg.adblock_custom_block.clone(),
-                cfg.adblock_custom_allow.clone(),
-                current_hosts_mtime,
-            );
-            if rules_sig != last_adblock_rules {
-                adblock_state.reload_rules(
-                    root,
-                    &cfg.adblock_custom_block,
-                    &cfg.adblock_custom_allow,
-                );
-                last_adblock_rules = rules_sig;
-            }
             if cfg.adblock_mode == AdBlockMode::LocalBlocker {
+                let current_hosts_mtime = store::mtime(&adblock::blocklist_file(root));
+                let rules_sig = (
+                    cfg.adblock_custom_block.clone(),
+                    cfg.adblock_custom_allow.clone(),
+                    current_hosts_mtime,
+                );
+                if !adblock_rules_loaded || last_adblock_rules.as_ref() != Some(&rules_sig) {
+                    adblock_state.reload_rules(
+                        root,
+                        &cfg.adblock_custom_block,
+                        &cfg.adblock_custom_allow,
+                    );
+                    last_adblock_rules = Some(rules_sig);
+                    adblock_rules_loaded = true;
+                }
                 if !adblock_state.running.load(Ordering::Relaxed) {
                     if let Ok(ip) = adblock_state.start() {
                         if last_adblock_mode != AdBlockMode::LocalBlocker {
@@ -434,11 +490,18 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                         busy.store(false, Ordering::Release);
                     });
                 }
-            } else if adblock_state.running.load(Ordering::Relaxed) {
-                adblock_state.stop();
+            } else {
+                if adblock_state.running.load(Ordering::Relaxed) {
+                    adblock_state.stop();
+                }
+                if adblock_rules_loaded {
+                    adblock_state.clear_rules();
+                    adblock_rules_loaded = false;
+                    last_adblock_rules = None;
+                }
             }
             last_adblock_mode = cfg.adblock_mode;
-            adblock_state.save_snapshot(root);
+            adblock_state.save_snapshot(root, &mut last_adblock_snap);
             if cfg.usb_guard && !paused {
                 let current_usb: HashSet<PathBuf> =
                     platform::removable_drives().into_iter().collect();
@@ -458,7 +521,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 }
                 seen_usb = current_usb;
             }
-            let quiet_now = crate::monitor::active_quiet_status(&cfg).is_some();
+            let quiet_now = live_counters.is_quiet();
             if !paused && !quiet_now && scan_due(&cfg, last_sched_scan, store::now()) {
                 last_sched_scan = store::now();
                 let _ = store::save(&root.join("scheduled_scan.json"), &last_sched_scan);
@@ -508,7 +571,13 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                     failures.push(p);
                 }
             }
-            let state: Update = store::read(&root.join("update.json")).unwrap_or_default();
+            let update_path = root.join("update.json");
+            let cur_update_mtime = store::mtime(&update_path);
+            if cur_update_mtime != last_update_mtime {
+                cached_update = store::read(&update_path).unwrap_or_default();
+                last_update_mtime = cur_update_mtime;
+            }
+            let state = &cached_update;
             let has = root.join("definitions.json").is_file();
             if has && !ready {
                 ready = true;
@@ -519,7 +588,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
             if !has {
                 ready = false;
             }
-            if update_due(&cfg, &state, has, store::now())
+            if update_due(&cfg, state, has, store::now())
                 && !updating.swap(true, Ordering::AcqRel)
             {
                 let (r, busy) = (root.to_owned(), updating.clone());
@@ -550,17 +619,19 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 detail,
                 rules: state.rules,
                 hashes: state.hashes,
-                release: state.release,
+                release: state.release.clone(),
                 live_checked: live_counters.checked.load(Ordering::Relaxed),
                 live_blocked: live_counters.blocked.load(Ordering::Relaxed),
                 net_active: net_counters.active.load(Ordering::Relaxed),
                 net_flagged: net_counters.flagged.load(Ordering::Relaxed),
                 downloads_checked: c.downloads_checked.load(Ordering::Relaxed),
                 usb_checked: c.usb_checked.load(Ordering::Relaxed),
+                game_mode_app: live_counters.game_mode_app(),
+                quiet_hours_active: live_counters.quiet_hours.load(Ordering::Relaxed),
             };
             if health != previous {
                 health.time = store::now();
-                store::save(&root.join("monitor.json"), &health)?;
+                store::save_ephemeral(&root.join("monitor.json"), &health)?;
                 previous = health;
             }
             next = Instant::now() + Duration::from_secs(3);

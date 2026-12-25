@@ -1,6 +1,6 @@
 use crate::{
-    engine::Engine,
-    store::{self, Config, Finding},
+    engine::SharedEngine,
+    store::{self, Config, ConfigCache, Finding},
     tray, vault,
 };
 use sha2::{Digest, Sha256};
@@ -14,10 +14,10 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_SUCCESS, INVALID_HANDLE_VALUE},
@@ -41,6 +41,26 @@ use windows_sys::Win32::{
 pub struct LiveCounters {
     pub checked: AtomicU64,
     pub blocked: AtomicU64,
+    pub quiet_hours: AtomicBool,
+    pub game_mode: Mutex<Option<String>>,
+}
+
+impl LiveCounters {
+    pub fn game_mode_app(&self) -> Option<String> {
+        self.game_mode
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.quiet_hours.load(Ordering::Relaxed)
+            || self
+                .game_mode
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -171,21 +191,6 @@ pub fn in_quiet_hours_now(cfg: &Config) -> bool {
     )
 }
 
-pub fn active_game_or_stream_mode(cfg: &Config) -> Option<String> {
-    let procs = running_process_names();
-    detect_game_or_stream_with_custom(&procs, &cfg.custom_game_mode_apps)
-}
-
-pub fn active_quiet_status(cfg: &Config) -> Option<String> {
-    if let Some(app) = active_game_or_stream_mode(cfg) {
-        return Some(format!("Game mode ({app})"));
-    }
-    if in_quiet_hours_now(cfg) {
-        return Some("Quiet hours".into());
-    }
-    None
-}
-
 pub(crate) fn running_process_names() -> HashMap<u32, String> {
     let mut map = HashMap::new();
     unsafe {
@@ -210,8 +215,8 @@ pub(crate) fn running_process_names() -> HashMap<u32, String> {
     map
 }
 
-fn running_processes(protected_apps: &[String]) -> Vec<ProcInfo> {
-    let mut out = Vec::new();
+fn running_process_entries() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::with_capacity(256);
     let self_pid = std::process::id();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -225,21 +230,7 @@ fn running_processes(protected_apps: &[String]) -> Vec<ProcInfo> {
                 let pid = entry.th32ProcessID;
                 if pid > 4 && pid != self_pid {
                     let name = exe_name_from_wide(&entry.szExeFile);
-                    // Anti-cheat safe: never open a handle to a protected game process.
-                    let is_protected = protected_apps
-                        .iter()
-                        .any(|app| app.eq_ignore_ascii_case(&name));
-                    let path = if is_protected {
-                        None
-                    } else {
-                        process_image(pid)
-                    };
-                    out.push(ProcInfo {
-                        pid,
-                        ppid: entry.th32ParentProcessID,
-                        name,
-                        path,
-                    });
+                    out.push((pid, entry.th32ParentProcessID, name));
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -389,51 +380,86 @@ fn save_and_alert(root: &Path, mut finding: Finding, pid: Option<u32>, counters:
     }
 }
 
-pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
+pub fn run(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    counters: Arc<LiveCounters>,
+    shared_engine: Arc<SharedEngine>,
+) {
     let self_exe = std::env::current_exe().ok();
-    let initial_cfg = Config::load(&root).unwrap_or_else(|_| Config::initial());
-    let mut seen_pids: HashSet<u32> = running_processes(&initial_cfg.exploit_guard_apps)
+    let mut cfg_cache = ConfigCache::default();
+    let mut seen_pids: HashSet<u32> = running_process_entries()
         .into_iter()
-        .map(|p| p.pid)
+        .map(|(pid, _, _)| pid)
         .collect();
     let mut seen_startup = startup_entries();
     let mut clean_cache: HashMap<(PathBuf, u64, SystemTime), ()> = HashMap::new();
-    let mut engine: Option<Engine> = None;
-    let mut def_ver: Option<SystemTime> = None;
-    let mut last_use = Instant::now();
+    let mut read_buf = vec![0u8; 128 * 1024];
     let mut tick: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        let Ok(cfg) = Config::load(&root) else {
+        let Ok(cfg) = cfg_cache.load(&root) else {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let sleep_ms = if cfg.exploit_guard { 800 } else { 2000 };
+        let sleep_ms = if cfg.exploit_guard { 1000 } else { 2500 };
         thread::sleep(Duration::from_millis(sleep_ms));
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if !cfg.live_monitor && !cfg.exploit_guard {
-            if last_use.elapsed() > Duration::from_secs(60) {
-                engine = None;
+        let in_quiet_hours = in_quiet_hours_now(&cfg);
+        counters
+            .quiet_hours
+            .store(in_quiet_hours, Ordering::Relaxed);
+
+        if !cfg.live_monitor && !cfg.exploit_guard && !cfg.credential_guard {
+            if let Ok(mut g) = counters.game_mode.lock() {
+                *g = None;
             }
+            tray::set_silent(in_quiet_hours);
             continue;
         }
-        let current_procs = running_processes(&cfg.exploit_guard_apps);
-        let pid_names: HashMap<u32, String> = current_procs
+
+        // Fast snapshot: only PID, PPID, and exe name (no OpenProcess per process!)
+        let entries = running_process_entries();
+        let pid_names: HashMap<u32, String> = entries
             .iter()
-            .map(|p| (p.pid, p.name.clone()))
+            .map(|(pid, _, name)| (*pid, name.clone()))
             .collect();
-        let active_pids: HashSet<u32> = pid_names.keys().copied().collect();
-        seen_pids.retain(|p| active_pids.contains(p));
-        let in_game_mode =
-            detect_game_or_stream_with_custom(&pid_names, &cfg.custom_game_mode_apps).is_some();
-        let in_quiet_hours = in_quiet_hours_now(&cfg);
+        seen_pids.retain(|p| pid_names.contains_key(p));
+
+        let game_mode_app =
+            detect_game_or_stream_with_custom(&pid_names, &cfg.custom_game_mode_apps);
+        let in_game_mode = game_mode_app.is_some();
+        if let Ok(mut g) = counters.game_mode.lock() {
+            if *g != game_mode_app {
+                *g = game_mode_app;
+            }
+        }
         tray::set_silent(in_game_mode || in_quiet_hours);
 
-        let new_procs: Vec<ProcInfo> = current_procs
+        // Only query full image path for brand-new PIDs (cuts OpenProcess calls by ~1000x!)
+        let new_procs: Vec<ProcInfo> = entries
             .into_iter()
-            .filter(|p| seen_pids.insert(p.pid))
+            .filter(|(pid, _, _)| seen_pids.insert(*pid))
+            .map(|(pid, ppid, name)| {
+                // Anti-cheat safe: never open a handle to a protected game process.
+                let is_protected = cfg
+                    .exploit_guard_apps
+                    .iter()
+                    .any(|app| app.eq_ignore_ascii_case(&name));
+                let path = if is_protected {
+                    None
+                } else {
+                    process_image(pid)
+                };
+                ProcInfo {
+                    pid,
+                    ppid,
+                    name,
+                    path,
+                }
+            })
             .collect();
 
         // Credential & Info-Stealer Guard: immediately stop known password/browser-dumping tools
@@ -569,28 +595,9 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             }
         }
 
-        if new_procs.is_empty() && new_startups.is_empty() {
-            if last_use.elapsed() > Duration::from_secs(60) {
-                engine = None;
-            }
-            continue;
-        }
-
-        // Load or refresh engine only when there is a new process or startup item to inspect
-        if let Ok(v) = fs::metadata(root.join("definitions.json")).and_then(|m| m.modified()) {
-            if engine.is_none() || def_ver != Some(v) {
-                if let Ok(e) = Engine::open(&root) {
-                    engine = Some(e);
-                    def_ver = Some(v);
-                }
-            }
-        }
-
+        // Filter out already-known clean processes BEFORE touching the shared rule engine
+        let mut to_scan_procs: Vec<(u32, PathBuf, (PathBuf, u64, SystemTime))> = Vec::new();
         for proc_info in new_procs {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let pid = proc_info.pid;
             let Some(exe_path) = proc_info.path else {
                 continue;
             };
@@ -610,12 +617,28 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             if clean_cache.contains_key(&cache_key) {
                 continue;
             }
-            last_use = Instant::now();
+            to_scan_procs.push((proc_info.pid, exe_path, cache_key));
+        }
+
+        if to_scan_procs.is_empty() && new_startups.is_empty() {
+            continue;
+        }
+
+        // Reuse the single shared compiled engine only when an uncached app or startup item needs checking
+        let shared = shared_engine.get(&root).ok();
+        let scanner = shared.as_ref().map(|e| e.clone_scanner());
+
+        for (pid, exe_path, cache_key) in to_scan_procs {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             counters.checked.fetch_add(1, Ordering::Relaxed);
 
             let mut finding = None;
-            if let Some(eng) = engine.as_ref() {
-                if let Ok((hit, _)) = eng.file(&exe_path, "Live monitor", &stop) {
+            if let (Some(eng), Some(sc)) = (shared.as_ref(), scanner.as_ref()) {
+                if let Ok((hit, _, _)) =
+                    eng.file_with_scanner(sc, &mut read_buf, &exe_path, "Live monitor", &stop)
+                {
                     finding = hit;
                 }
             }
@@ -649,14 +672,15 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<LiveCounters>) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            last_use = Instant::now();
             if let Some(target) = extract_exe_path(&cmd) {
                 if self_exe.as_ref().is_some_and(|s| s == &target) {
                     continue;
                 }
                 let mut finding = None;
-                if let Some(eng) = engine.as_ref() {
-                    if let Ok((hit, _)) = eng.file(&target, "Startup guard", &stop) {
+                if let (Some(eng), Some(sc)) = (shared.as_ref(), scanner.as_ref()) {
+                    if let Ok((hit, _, _)) =
+                        eng.file_with_scanner(sc, &mut read_buf, &target, "Startup guard", &stop)
+                    {
                         finding = hit;
                     }
                 }

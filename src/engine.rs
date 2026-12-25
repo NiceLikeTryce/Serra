@@ -11,10 +11,11 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub const CONTENT: usize = 32 * 1024 * 1024;
 const EXPANDED: usize = 48 * 1024 * 1024;
@@ -45,6 +46,88 @@ pub struct Engine {
     vt_key: String,
     vt_cache: Mutex<HashMap<String, Option<Hit>>>,
     vt_timestamps: Mutex<VecDeque<Instant>>,
+}
+
+#[derive(Default)]
+pub struct SharedEngine {
+    inner: Mutex<Option<(SystemTime, Arc<Engine>)>>,
+}
+
+impl SharedEngine {
+    pub fn get(&self, root: &Path) -> Result<Arc<Engine>> {
+        let defs_mtime = fs::metadata(root.join("definitions.json"))?.modified()?;
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ver, eng)) = guard.as_ref() {
+                if *ver == defs_mtime {
+                    return Ok(Arc::clone(eng));
+                }
+            }
+        }
+        let fresh = Arc::new(Engine::open(root)?);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((defs_mtime, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+}
+
+const MAX_CLEAN_CACHE: usize = 60_000;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanFileCache {
+    pub defs_stamp: u64,
+    pub entries: HashMap<String, [u64; 3]>,
+}
+
+fn time_stamp_secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn file_sig(meta: &fs::Metadata) -> Option<[u64; 3]> {
+    let d = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some([meta.len(), d.as_secs(), u64::from(d.subsec_nanos())])
+}
+
+fn cache_key(path: &Path) -> String {
+    path.to_string_lossy().to_ascii_lowercase()
+}
+
+impl CleanFileCache {
+    pub fn load(root: &Path, defs_stamp: u64) -> Self {
+        if defs_stamp == 0 {
+            return Self::default();
+        }
+        let path = root.join("scan_cache.json");
+        match store::read::<Self>(&path) {
+            Ok(c) if c.defs_stamp == defs_stamp => c,
+            _ => Self {
+                defs_stamp,
+                entries: HashMap::new(),
+            },
+        }
+    }
+
+    pub fn is_clean(&self, path: &Path, sig: [u64; 3]) -> bool {
+        self.entries.get(&cache_key(path)).copied() == Some(sig)
+    }
+
+    pub fn insert(&mut self, path: &Path, sig: [u64; 3]) {
+        if self.entries.len() >= MAX_CLEAN_CACHE {
+            let remove_n = self.entries.len() / 4;
+            let keys: Vec<String> = self.entries.keys().take(remove_n).cloned().collect();
+            for k in keys {
+                self.entries.remove(&k);
+            }
+        }
+        self.entries.insert(cache_key(path), sig);
+    }
+
+    pub fn save(&self, root: &Path) {
+        if self.defs_stamp != 0 {
+            let _ = store::save_ephemeral(&root.join("scan_cache.json"), self);
+        }
+    }
 }
 #[derive(Clone)]
 struct Hit {
@@ -93,6 +176,9 @@ impl Engine {
     }
     pub fn is_allowed(&self, path: &Path) -> bool {
         store::path_allowed(&self.allowlist, path)
+    }
+    pub fn clone_scanner(&self) -> boreal::Scanner {
+        self.rules.clone()
     }
     fn virustotal(&self, digest: &str, cancel: &AtomicBool) -> Option<Hit> {
         if self.vt_key.is_empty() || cancel.load(Ordering::Relaxed) {
@@ -170,6 +256,7 @@ impl Engine {
     }
     fn content(
         &self,
+        scanner: &boreal::Scanner,
         bytes: &[u8],
         digest: &str,
         depth: usize,
@@ -183,7 +270,7 @@ impl Engine {
         if known.as_ref().is_some_and(|h| h.confirmed) {
             return Ok(known);
         }
-        let result = self.rules.scan_mem(bytes);
+        let result = scanner.scan_mem(bytes);
         let matched = match result {
             Ok(r) => r,
             Err((_, partial)) => {
@@ -252,7 +339,7 @@ impl Engine {
                 .collect::<String>();
             drop(f);
             let digest = format!("{:x}", Sha256::digest(&raw));
-            let hit = self.content(&raw, &digest, depth + 1, b, cancel)?;
+            let hit = self.content(scanner, &raw, &digest, depth + 1, b, cancel)?;
             if let Some(mut h) = hit {
                 h.label = format!("{} in {}", h.label, name);
                 if h.confirmed {
@@ -277,7 +364,7 @@ impl Engine {
             limited: bytes.is_none(),
         };
         let mut hit = if let Some(raw) = bytes {
-            self.content(raw, digest, 0, &mut budget, cancel)?
+            self.content(&self.rules, raw, digest, 0, &mut budget, cancel)?
         } else {
             self.known(digest)
         };
@@ -300,6 +387,7 @@ impl Engine {
             vt: h.vt,
         }))
     }
+    #[cfg(test)]
     pub fn file(
         &self,
         path: &Path,
@@ -309,16 +397,27 @@ impl Engine {
         if self.is_allowed(path) {
             return Ok((None, false));
         }
-        let (hit, _, limited) = self.file_with_digest(path, origin, cancel)?;
+        let mut buf = vec![0u8; 128 * 1024];
+        let (hit, _, limited) =
+            self.file_with_scanner(&self.rules, &mut buf, path, origin, cancel)?;
         Ok((hit, limited))
     }
-    pub fn file_with_digest(
+    pub fn file_with_scanner(
         &self,
+        scanner: &boreal::Scanner,
+        buf: &mut [u8],
         path: &Path,
         origin: &str,
         cancel: &AtomicBool,
     ) -> Result<(Option<Finding>, String, bool)> {
         let before = store::regular(path)?;
+        if before.len() == 0 {
+            return Ok((
+                None,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                false,
+            ));
+        }
         let mut file = File::open(path)?;
         let mut hash = Sha256::new();
         let mut small = before.len() <= CONTENT as u64;
@@ -327,13 +426,12 @@ impl Engine {
         } else {
             0
         });
-        let mut buf = vec![0; 128 * 1024];
         let mut total = 0u64;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 bail!("Cancelled")
             }
-            let n = file.read(&mut buf)?;
+            let n = file.read(buf)?;
             if n == 0 {
                 break;
             }
@@ -362,7 +460,7 @@ impl Engine {
             limited: !small,
         };
         let mut hit = if small {
-            self.content(&raw, &digest, 0, &mut budget, cancel)?
+            self.content(scanner, &raw, &digest, 0, &mut budget, cancel)?
         } else {
             self.known(&digest)
         };
@@ -460,7 +558,6 @@ pub fn scan(
         at: store::now(),
         ..Default::default()
     };
-    let mut last = Instant::now() - Duration::from_secs(1);
 
     let active_path = root.join("active_scan.json");
     let write_active = |r: &Report, p: &Path| {
@@ -474,18 +571,19 @@ pub fn scan(
             current: p.display().to_string(),
             updated: store::now(),
         };
-        let _ = store::save(&active_path, &state);
+        let _ = store::save_ephemeral(&active_path, &state);
     };
 
-    // Quick pre-count so the progress bar can display an accurate percentage.
+    // Single-pass file discovery (avoids walking every folder twice)
+    let mut work_list: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     {
-        let mut counted_files: HashSet<PathBuf> = HashSet::new();
-        let mut count_last = Instant::now() - Duration::from_secs(1);
-        'count: for (path, _) in &ordered_roots {
+        let mut discover_last = Instant::now() - Duration::from_secs(1);
+        'discover: for (path, newest_first) in &ordered_roots {
             if engine.is_allowed(path) {
                 continue;
             }
-            for item in walkdir::WalkDir::new(path)
+            let walker = walkdir::WalkDir::new(path)
                 .follow_links(false)
                 .follow_root_links(false)
                 .into_iter()
@@ -495,140 +593,219 @@ pub fn scan(
                         && fs::symlink_metadata(e.path())
                             .map(|m| !platform::reparse(&m))
                             .unwrap_or(true)
-                })
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    report.cancelled = true;
-                    break 'count;
-                }
-                if let Ok(e) = item {
-                    if e.file_type().is_file() && counted_files.insert(e.into_path())
-                        && count_last.elapsed() >= Duration::from_millis(200) {
-                            progress(&report, Path::new("Counting files…"));
-                            write_active(&report, Path::new("Counting files…"));
-                            count_last = Instant::now();
+                });
+            if *newest_first {
+                let mut batch: Vec<(SystemTime, PathBuf)> = Vec::new();
+                for item in walker {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break 'discover;
+                    }
+                    match item {
+                        Ok(e) if e.file_type().is_file() => {
+                            let p = e.into_path();
+                            if seen_paths.insert(p.clone()) {
+                                let mt = fs::metadata(&p)
+                                    .and_then(|m| m.modified())
+                                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                                batch.push((mt, p));
+                            }
                         }
+                        Err(_) => report.skipped += 1,
+                        _ => {}
+                    }
+                    if discover_last.elapsed() >= Duration::from_millis(200) {
+                        report.total = (work_list.len() + batch.len()) as u64;
+                        progress(&report, Path::new("Finding files…"));
+                        write_active(&report, Path::new("Finding files…"));
+                        discover_last = Instant::now();
+                    }
+                }
+                batch.sort_by_key(|a| std::cmp::Reverse(a.0));
+                work_list.extend(batch.into_iter().map(|(_, p)| p));
+            } else {
+                for item in walker {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break 'discover;
+                    }
+                    match item {
+                        Ok(e) if e.file_type().is_file() => {
+                            let p = e.into_path();
+                            if seen_paths.insert(p.clone()) {
+                                work_list.push(p);
+                            }
+                        }
+                        Err(_) => report.skipped += 1,
+                        _ => {}
+                    }
+                    if discover_last.elapsed() >= Duration::from_millis(200) {
+                        report.total = work_list.len() as u64;
+                        progress(&report, Path::new("Finding files…"));
+                        write_active(&report, Path::new("Finding files…"));
+                        discover_last = Instant::now();
+                    }
                 }
             }
         }
-        report.total = counted_files.len() as u64;
+        report.total = work_list.len() as u64 + report.skipped;
         if !report.cancelled && report.total > 0 {
             progress(&report, Path::new("Starting scan…"));
             write_active(&report, Path::new("Starting scan…"));
         }
     }
 
-    let mut scanned_files: HashSet<PathBuf> = HashSet::new();
-    let mut last_active = Instant::now() - Duration::from_secs(1);
+    let use_cache = kind != Kind::Custom;
+    let defs_stamp = store::mtime(&root.join("definitions.json"))
+        .map(time_stamp_secs)
+        .unwrap_or(0);
+    let clean_cache = Mutex::new(if use_cache {
+        CleanFileCache::load(root, defs_stamp)
+    } else {
+        CleanFileCache::default()
+    });
+    let cache_dirty = AtomicBool::new(false);
 
-    let mut scan_one = |p: &Path, report: &mut Report| -> Result<bool> {
+    if !report.cancelled && !work_list.is_empty() {
+        let worker_count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+            .min(work_list.len());
+        let next_idx = AtomicU64::new(0);
+        let total_work = work_list.len();
+        let origin = kind.title();
+        enum ScanEvent {
+            Scanned {
+                path: PathBuf,
+                limited: bool,
+                finding: Option<Box<Finding>>,
+            },
+            Skipped(PathBuf),
+        }
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<ScanEvent>(256);
+
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                let tx = ev_tx.clone();
+                let engine_ref = &engine;
+                let work_ref = &work_list;
+                let idx_ref = &next_idx;
+                let cache_ref = &clean_cache;
+                let dirty_ref = &cache_dirty;
+                s.spawn(move || {
+                    let scanner = engine_ref.clone_scanner();
+                    let mut read_buf = vec![0u8; 128 * 1024];
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed) as usize;
+                        if i >= total_work {
+                            break;
+                        }
+                        let path = &work_ref[i];
+                        if engine_ref.is_allowed(path) {
+                            let _ = tx.send(ScanEvent::Scanned {
+                                path: path.clone(),
+                                limited: false,
+                                finding: None,
+                            });
+                            continue;
+                        }
+                        let sig = if use_cache {
+                            store::regular(path).ok().and_then(|m| file_sig(&m))
+                        } else {
+                            None
+                        };
+                        if let Some(sig) = sig {
+                            if cache_ref
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_clean(path, sig)
+                            {
+                                let _ = tx.send(ScanEvent::Scanned {
+                                    path: path.clone(),
+                                    limited: false,
+                                    finding: None,
+                                });
+                                continue;
+                            }
+                        }
+                        match engine_ref
+                            .file_with_scanner(&scanner, &mut read_buf, path, origin, cancel)
+                        {
+                            Ok((finding, _, limited)) => {
+                                if finding.is_none() && !limited {
+                                    if let Some(sig) = sig {
+                                        cache_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(path, sig);
+                                        dirty_ref.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                let _ = tx.send(ScanEvent::Scanned {
+                                    path: path.clone(),
+                                    limited,
+                                    finding: finding.map(Box::new),
+                                });
+                            }
+                            Err(_) if cancel.load(Ordering::Relaxed) => break,
+                            Err(_) => {
+                                let _ = tx.send(ScanEvent::Skipped(path.clone()));
+                            }
+                        }
+                    }
+                });
+            }
+            drop(ev_tx);
+
+            let mut last_ui = Instant::now() - Duration::from_secs(1);
+            let mut last_active = Instant::now() - Duration::from_secs(1);
+            for ev in ev_rx {
+                let p = match ev {
+                    ScanEvent::Scanned {
+                        path,
+                        limited,
+                        finding,
+                    } => {
+                        report.scanned += 1;
+                        report.limited += u64::from(limited);
+                        if let Some(h) = finding {
+                            report.detected += 1;
+                            let _ = h.save(root);
+                        }
+                        path
+                    }
+                    ScanEvent::Skipped(path) => {
+                        report.skipped += 1;
+                        path
+                    }
+                };
+                report.total = report.total.max(report.scanned + report.skipped);
+                if last_ui.elapsed() >= Duration::from_millis(160) {
+                    progress(&report, &p);
+                    last_ui = Instant::now();
+                }
+                if last_active.elapsed() >= Duration::from_millis(500) {
+                    write_active(&report, &p);
+                    last_active = Instant::now();
+                }
+            }
+        });
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
-            return Ok(false);
-        }
-        if engine.is_allowed(p) || !scanned_files.insert(p.to_path_buf()) {
-            return Ok(true);
-        }
-        if last.elapsed() >= Duration::from_millis(200) {
-            progress(report, p);
-            last = Instant::now();
-        }
-        if last_active.elapsed() >= Duration::from_millis(500) {
-            write_active(report, p);
-            last_active = Instant::now();
-        }
-        match engine.file(p, kind.title(), cancel) {
-            Ok((hit, limited)) => {
-                report.scanned += 1;
-                report.limited += u64::from(limited);
-                report.total = report.total.max(report.scanned + report.skipped);
-                if let Some(h) = hit {
-                    report.detected += 1;
-                    h.save(root)?;
-                }
-            }
-            Err(_) if cancel.load(Ordering::Relaxed) => {
-                report.cancelled = true;
-                return Ok(false);
-            }
-            Err(_) => {
-                report.skipped += 1;
-                report.total = report.total.max(report.scanned + report.skipped);
-            }
-        }
-        Ok(true)
-    };
-
-    'all: for (path, newest_first) in ordered_roots {
-        if report.cancelled {
-            break 'all;
-        }
-        if engine.is_allowed(&path) {
-            continue;
-        }
-        let entries = walkdir::WalkDir::new(&path)
-            .follow_links(false)
-            .follow_root_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                !e.path().starts_with(root)
-                    && !engine.is_allowed(e.path())
-                    && fs::symlink_metadata(e.path())
-                        .map(|m| !platform::reparse(&m))
-                        .unwrap_or(true)
-            });
-        if newest_first {
-            let mut batch: Vec<(SystemTime, PathBuf)> = Vec::new();
-            for item in entries {
-                if cancel.load(Ordering::Relaxed) {
-                    report.cancelled = true;
-                    break 'all;
-                }
-                let e = match item {
-                    Ok(e) => e,
-                    Err(_) => {
-                        report.skipped += 1;
-                        continue;
-                    }
-                };
-                if !e.file_type().is_file() {
-                    continue;
-                }
-                let mtime = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                batch.push((mtime, e.into_path()));
-            }
-            batch.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, file_path) in batch {
-                if !scan_one(&file_path, &mut report)? {
-                    break 'all;
-                }
-            }
-        } else {
-            for item in entries {
-                if cancel.load(Ordering::Relaxed) {
-                    report.cancelled = true;
-                    break 'all;
-                }
-                let e = match item {
-                    Ok(e) => e,
-                    Err(_) => {
-                        report.skipped += 1;
-                        continue;
-                    }
-                };
-                if !e.file_type().is_file() {
-                    continue;
-                }
-                if !scan_one(e.path(), &mut report)? {
-                    break 'all;
-                }
-            }
         }
     }
+
+    if use_cache && cache_dirty.load(Ordering::Relaxed) {
+        clean_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save(root);
+    }
+
     let _ = fs::remove_file(&active_path);
     report.ended = store::now();
     store::save(
@@ -642,4 +819,32 @@ pub fn scan(
         &report,
     )?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_file_cache_validates_signature_and_definitions_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("clean.bin");
+        fs::write(&sample, b"hello").unwrap();
+        let sig = file_sig(&fs::metadata(&sample).unwrap()).unwrap();
+
+        let mut cache = CleanFileCache::load(dir.path(), 100);
+        assert!(!cache.is_clean(&sample, sig));
+        cache.insert(&sample, sig);
+        assert!(cache.is_clean(&sample, sig));
+        cache.save(dir.path());
+
+        let reloaded = CleanFileCache::load(dir.path(), 100);
+        assert!(reloaded.is_clean(&sample, sig));
+
+        let modified_sig = [sig[0] + 1, sig[1], sig[2]];
+        assert!(!reloaded.is_clean(&sample, modified_sig));
+
+        let invalidated = CleanFileCache::load(dir.path(), 101);
+        assert!(!invalidated.is_clean(&sample, sig));
+    }
 }
