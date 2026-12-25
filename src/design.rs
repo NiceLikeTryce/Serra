@@ -174,21 +174,14 @@ pub fn unified_header(
                 palette.text,
             );
 
-            // Center: Floating rounded-full pill navigation bar
+            // Center: Floating rounded-full pill navigation bar (fixed widths + locked text positions)
             let tabs = ["Home", "Shield", "Scan", "Settings"];
             let mut item_widths = [0.0_f32; 4];
             let mut total_w = 8.0_f32; // outer left + right 4px pad
             for (idx, label) in tabs.iter().enumerate() {
-                let is_active = idx == active_tab;
-                let font = if is_active {
-                    bold(13.)
-                } else {
-                    FontId::proportional(13.)
-                };
-                let g = painter.layout_no_wrap((*label).to_owned(), font, palette.text);
-                let dot_space = if is_active { 14. } else { 0. };
+                let g = painter.layout_no_wrap((*label).to_owned(), bold(13.), palette.text);
                 let badge_space = if idx == 2 && alerts > 0 { 22. } else { 0. };
-                let w = (g.size().x + 30. + dot_space + badge_space).max(66.);
+                let w = (g.size().x + 42. + badge_space).max(84.).round();
                 item_widths[idx] = w;
                 total_w += w;
                 if idx + 1 < tabs.len() {
@@ -197,8 +190,10 @@ pub fn unified_header(
             }
 
             let pill_h = 36.;
-            let pill_rect =
-                Rect::from_center_size(pos2(rect.center().x, center_y), vec2(total_w, pill_h));
+            let pill_rect = Rect::from_center_size(
+                pos2(rect.center().x.round(), center_y),
+                vec2(total_w, pill_h),
+            );
             set_nav_pill_bounds(pill_rect.left() - 2., pill_rect.right() + 2.);
 
             painter.rect_filled(pill_rect, pill_h * 0.5, palette.surface);
@@ -232,28 +227,20 @@ pub fn unified_header(
                 } else {
                     palette.secondary_text
                 };
-                let font = if is_active {
-                    bold(13.)
-                } else {
-                    FontId::proportional(13.)
-                };
-                let galley = painter.layout_no_wrap((*label).to_owned(), font, text_color);
-                let dot_space = if is_active { 12. } else { 0. };
+                let galley = painter.layout_no_wrap((*label).to_owned(), bold(13.), text_color);
                 let badge_space = if idx == 2 && alerts > 0 { 22. } else { 0. };
-                let content_w = dot_space + galley.size().x + badge_space;
-                let start_x = item_rect.center().x - content_w * 0.5;
-
-                let mut text_x = start_x;
+                let text_x = (item_rect.center().x - galley.size().x * 0.5 - badge_space * 0.5
+                    + 3.0)
+                    .round();
+                let text_y = (item_rect.center().y - galley.size().y * 0.5).round();
                 if is_active {
                     painter.circle_filled(
-                        pos2(start_x + 3.0, item_rect.center().y),
+                        pos2(text_x - 8.5, item_rect.center().y),
                         3.0,
                         palette.accent,
                     );
-                    text_x += 12.;
                 }
-                let text_y = (item_rect.center().y - galley.size().y * 0.5).round();
-                painter.galley(pos2(text_x.round(), text_y), galley, text_color);
+                painter.galley(pos2(text_x, text_y), galley, text_color);
 
                 if idx == 2 && alerts > 0 {
                     let btxt = if alerts > 99 {
@@ -724,11 +711,7 @@ pub fn segment(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     let p = Palette::from_visuals(ui.visuals());
     let btn = egui::Button::new(
         RichText::new(label)
-            .font(if active {
-                bold(12.5)
-            } else {
-                FontId::proportional(12.5)
-            })
+            .font(bold(12.5))
             .color(if active { p.text } else { p.secondary_text }),
     )
     .fill(if active { p.hover } else { p.surface })
