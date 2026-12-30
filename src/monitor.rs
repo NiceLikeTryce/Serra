@@ -35,6 +35,7 @@ use windows_sys::Win32::{
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         },
     },
+    UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
 };
 
 #[derive(Default)]
@@ -42,6 +43,7 @@ pub struct LiveCounters {
     pub checked: AtomicU64,
     pub blocked: AtomicU64,
     pub quiet_hours: AtomicBool,
+    pub shell_block_active: AtomicBool,
     pub game_mode: Mutex<Option<String>>,
 }
 
@@ -96,33 +98,113 @@ fn exe_name_from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-const GAME_AND_STREAM_APPS: &[(&str, &str)] = &[
+const STREAM_APPS: &[(&str, &str)] = &[
     ("obs64.exe", "OBS Studio"),
     ("obs32.exe", "OBS Studio"),
     ("streamlabs obs.exe", "Streamlabs"),
+];
+
+const GAME_APPS: &[(&str, &str)] = &[
     ("league of legends.exe", "League of Legends"),
     ("valorant.exe", "VALORANT"),
     ("valorant-win64-shipping.exe", "VALORANT"),
     ("cs2.exe", "Counter-Strike 2"),
+    ("csgo.exe", "Counter-Strike"),
+    ("cstrike_win64.exe", "Counter-Strike"),
+    ("cstrike.exe", "Counter-Strike"),
+    ("tf_win64.exe", "Team Fortress 2"),
+    ("tf.exe", "Team Fortress 2"),
+    ("hl2.exe", "Source Game"),
     ("wowclassic.exe", "World of Warcraft"),
     ("wow.exe", "World of Warcraft"),
+    ("wow-64.exe", "World of Warcraft"),
     ("dota2.exe", "Dota 2"),
     ("overwatch.exe", "Overwatch"),
     ("r5apex.exe", "Apex Legends"),
     ("fortniteclient-win64-shipping.exe", "Fortnite"),
     ("rocketleague.exe", "Rocket League"),
     ("eldenring.exe", "Elden Ring"),
+    ("deadlock.exe", "Deadlock"),
     ("gta5.exe", "GTA V"),
+    ("gta5_be.exe", "GTA V"),
+    ("gta5_enhanced.exe", "GTA V"),
     ("cod.exe", "Call of Duty"),
+    ("iw3mp.exe", "Call of Duty"),
+    ("iw3sp.exe", "Call of Duty"),
     ("iw4mp.exe", "Call of Duty"),
+    ("iw4sp.exe", "Call of Duty"),
     ("iw4x.exe", "Call of Duty"),
+    ("iw4x (mm).exe", "Call of Duty"),
     ("minecraft.windows.exe", "Minecraft"),
+    ("javaw.exe", "Minecraft"),
 ];
+
+fn is_d3d_fullscreen_game() -> bool {
+    unsafe {
+        let mut state: i32 = 0;
+        if SHQueryUserNotificationState(&mut state) == 0 {
+            state == QUNS_RUNNING_D3D_FULL_SCREEN
+        } else {
+            false
+        }
+    }
+}
+
+pub(crate) fn detect_game_only(
+    procs: &HashMap<u32, String>,
+    custom: &[String],
+    protected: &[String],
+) -> Option<String> {
+    for name in procs.values() {
+        let lower = name.to_ascii_lowercase();
+        for &(exe, label) in GAME_APPS {
+            if lower == exe {
+                return Some(label.to_owned());
+            }
+        }
+    }
+    for name in procs.values() {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        for entry in custom {
+            let want = entry.trim().to_ascii_lowercase();
+            if want.is_empty() {
+                continue;
+            }
+            let want_stem = want.strip_suffix(".exe").unwrap_or(&want);
+            if lower == want || stem == want_stem {
+                let display = entry
+                    .trim()
+                    .strip_suffix(".exe")
+                    .or_else(|| entry.trim().strip_suffix(".EXE"))
+                    .unwrap_or(entry.trim());
+                return Some(display.to_owned());
+            }
+        }
+    }
+    for name in procs.values() {
+        let lower = name.to_ascii_lowercase();
+        if crate::exploit_guard::is_browser_app(&lower)
+            || lower == "discord.exe"
+            || lower == "leagueclient.exe"
+        {
+            continue;
+        }
+        if protected.iter().any(|p| p.eq_ignore_ascii_case(&lower)) {
+            let display = name
+                .strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".EXE"))
+                .unwrap_or(name);
+            return Some(display.to_owned());
+        }
+    }
+    None
+}
 
 pub(crate) fn detect_game_or_stream(procs: &HashMap<u32, String>) -> Option<&'static str> {
     for name in procs.values() {
         let lower = name.to_ascii_lowercase();
-        for &(exe, label) in GAME_AND_STREAM_APPS {
+        for &(exe, label) in GAME_APPS.iter().chain(STREAM_APPS.iter()) {
             if lower == exe {
                 return Some(label);
             }
@@ -161,6 +243,15 @@ pub(crate) fn detect_game_or_stream_with_custom(
         }
     }
     None
+}
+
+pub(crate) fn shell_block_should_activate(
+    paused: bool,
+    block_shells: bool,
+    block_shells_in_games: bool,
+    game_running: bool,
+) -> bool {
+    !paused && (block_shells || (block_shells_in_games && game_running))
 }
 
 pub fn in_quiet_hours_at(enabled: bool, start_hour: u8, end_hour: u8, current_hour: u8) -> bool {
@@ -402,7 +493,14 @@ pub fn run(
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let sleep_ms = if cfg.exploit_guard { 1000 } else { 2500 };
+        let fast_shell_watch = counters.shell_block_active.load(Ordering::Relaxed) || cfg.block_shells;
+        let sleep_ms = if fast_shell_watch {
+            400
+        } else if cfg.exploit_guard || cfg.block_shells_in_games {
+            1000
+        } else {
+            2500
+        };
         thread::sleep(Duration::from_millis(sleep_ms));
         if stop.load(Ordering::Relaxed) {
             break;
@@ -412,10 +510,16 @@ pub fn run(
             .quiet_hours
             .store(in_quiet_hours, Ordering::Relaxed);
 
-        if !cfg.live_monitor && !cfg.exploit_guard && !cfg.credential_guard {
+        if !cfg.live_monitor
+            && !cfg.exploit_guard
+            && !cfg.credential_guard
+            && !cfg.block_shells
+            && !cfg.block_shells_in_games
+        {
             if let Ok(mut g) = counters.game_mode.lock() {
                 *g = None;
             }
+            counters.shell_block_active.store(false, Ordering::Relaxed);
             tray::set_silent(in_quiet_hours);
             continue;
         }
@@ -428,14 +532,30 @@ pub fn run(
             .collect();
         seen_pids.retain(|p| pid_names.contains_key(p));
 
-        let game_mode_app =
-            detect_game_or_stream_with_custom(&pid_names, &cfg.custom_game_mode_apps);
+        let running_game = detect_game_only(
+            &pid_names,
+            &cfg.custom_game_mode_apps,
+            &cfg.exploit_guard_apps,
+        )
+        .or_else(|| is_d3d_fullscreen_game().then(|| "Fullscreen Game".to_owned()));
+        let game_mode_app = running_game
+            .clone()
+            .or_else(|| detect_game_or_stream_with_custom(&pid_names, &cfg.custom_game_mode_apps));
         let in_game_mode = game_mode_app.is_some();
         if let Ok(mut g) = counters.game_mode.lock() {
             if *g != game_mode_app {
                 *g = game_mode_app;
             }
         }
+        let shell_block_active = shell_block_should_activate(
+            cfg.is_paused(),
+            cfg.block_shells,
+            cfg.block_shells_in_games,
+            running_game.is_some(),
+        );
+        counters
+            .shell_block_active
+            .store(shell_block_active, Ordering::Relaxed);
         tray::set_silent(in_game_mode || in_quiet_hours);
 
         // Only query full image path for brand-new PIDs (cuts OpenProcess calls by ~1000x!)
@@ -505,9 +625,85 @@ pub fn run(
             }
         }
 
+        // Global Command Prompt & PowerShell RCE Blocker (active when switched On or automatically during any game)
+        let mut blocked_pids: HashSet<u32> = HashSet::new();
+        if shell_block_active {
+            for proc_info in &new_procs {
+                if !crate::exploit_guard::is_command_shell(&proc_info.name) {
+                    continue;
+                }
+                let parent_name = pid_names
+                    .get(&proc_info.ppid)
+                    .map(String::as_str)
+                    .unwrap_or("Unknown app");
+                // Never block Serra's own helper commands
+                if parent_name.eq_ignore_ascii_case("serra.exe") {
+                    continue;
+                }
+                let terminated = terminate_pid(proc_info.pid);
+                if terminated {
+                    counters.blocked.fetch_add(1, Ordering::Relaxed);
+                }
+                blocked_pids.insert(proc_info.pid);
+                let reason = if let Some(game) = running_game.as_deref() {
+                    format!(
+                        "Blocked {} (started by {}) while playing {} to prevent remote command execution.",
+                        proc_info.name, parent_name, game
+                    )
+                } else {
+                    format!(
+                        "Blocked {} (started by {}) while Command & PowerShell Blocker is turned on.",
+                        proc_info.name, parent_name
+                    )
+                };
+                let child_path_str = proc_info
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| proc_info.name.clone());
+                crate::exploit_guard::record_event(
+                    &root,
+                    crate::exploit_guard::ExploitEvent {
+                        at: store::now(),
+                        parent_name: parent_name.to_owned(),
+                        parent_pid: proc_info.ppid,
+                        child_name: proc_info.name.clone(),
+                        child_path: child_path_str,
+                        reason: reason.clone(),
+                        terminated,
+                    },
+                );
+                let digest = format!(
+                    "{:x}",
+                    Sha256::digest(
+                        format!("rce:{}:{}:{}", parent_name, proc_info.name, store::now())
+                            .as_bytes()
+                    )
+                );
+                let finding = Finding {
+                    path: proc_info
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
+                    digest,
+                    name: format!("RCE Guard blocked {}", proc_info.name),
+                    confirmed: false,
+                    at: store::now(),
+                    origin: "RCE Guard".into(),
+                    detail: reason,
+                    vt: None,
+                };
+                let _ = finding.save(&root);
+                tray::alert(terminated);
+            }
+        }
+
         // Anti-cheat-safe Exploit Guard: stop protected games/apps from spawning shells or temp payloads
         if cfg.exploit_guard {
             for proc_info in &new_procs {
+                if blocked_pids.contains(&proc_info.pid) {
+                    continue;
+                }
                 if let Some(parent_name) = pid_names.get(&proc_info.ppid) {
                     if let Some(verdict) = crate::exploit_guard::evaluate_spawn(
                         parent_name,
@@ -748,5 +944,24 @@ mod tests {
         assert!(!in_quiet_hours_at(true, 22, 8, 15));
         assert!(in_quiet_hours_at(true, 13, 17, 14));
         assert!(!in_quiet_hours_at(true, 13, 17, 18));
+    }
+
+    #[test]
+    fn shell_blocker_auto_enables_during_games_and_respects_switch() {
+        assert!(!shell_block_should_activate(false, false, true, false));
+        assert!(shell_block_should_activate(false, false, true, true));
+        assert!(shell_block_should_activate(false, true, false, false));
+        assert!(!shell_block_should_activate(false, false, false, true));
+        assert!(!shell_block_should_activate(true, true, true, true));
+
+        let mut procs = HashMap::new();
+        procs.insert(10, "obs64.exe".into());
+        procs.insert(11, "chrome.exe".into());
+        assert_eq!(detect_game_only(&procs, &[], &[]), None);
+        procs.insert(12, "WowClassic.exe".into());
+        assert_eq!(
+            detect_game_only(&procs, &[], &[]).as_deref(),
+            Some("World of Warcraft")
+        );
     }
 }

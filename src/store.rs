@@ -77,6 +77,10 @@ pub struct Config {
     pub credential_guard: bool,
     #[serde(default = "default_downloads")]
     pub ransomware_guard: bool,
+    #[serde(default)]
+    pub block_shells: bool,
+    #[serde(default = "default_downloads")]
+    pub block_shells_in_games: bool,
     #[serde(default = "default_downloads")]
     pub exploit_guard: bool,
     #[serde(default = "default_downloads")]
@@ -215,6 +219,8 @@ impl Config {
             usb_guard: true,
             credential_guard: true,
             ransomware_guard: true,
+            block_shells: false,
+            block_shells_in_games: true,
             exploit_guard: true,
             exploit_guard_strict_drop: true,
             exploit_guard_whitelist_mode: true,
@@ -289,6 +295,8 @@ pub struct Health {
     pub game_mode_app: Option<String>,
     #[serde(default)]
     pub quiet_hours_active: bool,
+    #[serde(default)]
+    pub shell_block_active: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Report {

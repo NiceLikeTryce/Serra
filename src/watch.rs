@@ -441,6 +441,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 && !cfg.live_monitor
                 && !cfg.network_monitor
                 && !cfg.usb_guard
+                && !cfg.block_shells
                 && cfg.adblock_mode != AdBlockMode::LocalBlocker
                 && cfg.scan_schedule == ScanSchedule::Off
             {
@@ -628,6 +629,7 @@ pub(crate) fn run_with_volumes(root: &Path, volumes: fn() -> Vec<PathBuf>) -> Re
                 usb_checked: c.usb_checked.load(Ordering::Relaxed),
                 game_mode_app: live_counters.game_mode_app(),
                 quiet_hours_active: live_counters.quiet_hours.load(Ordering::Relaxed),
+                shell_block_active: live_counters.shell_block_active.load(Ordering::Relaxed),
             };
             if health != previous {
                 health.time = store::now();
