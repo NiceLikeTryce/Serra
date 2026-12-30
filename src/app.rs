@@ -1320,36 +1320,32 @@ impl App {
     fn render_scripts_extra(&mut self, ui: &mut egui::Ui, p: d::Palette) {
         let rce_on = self.config.block_shells || self.health.shell_block_active;
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Command Prompt & PowerShell Blocker (RCE Guard)")
-                            .font(d::bold(13.5))
-                            .color(p.text),
-                    );
-                    if rce_on {
-                        d::status_pill(ui, "Active", true);
-                    } else if self.config.block_shells_in_games {
-                        d::status_pill(ui, "Auto in Games", true);
-                    }
-                });
-                let sub = if self.config.block_shells {
-                    "Blocking Command Prompt, PowerShell, and script popups everywhere."
-                } else if self.health.shell_block_active {
-                    "Game detected: blocking Command Prompt, PowerShell, and scripts automatically."
-                } else if self.config.block_shells_in_games {
-                    "Automatically turns on whenever a game is running to block remote commands."
-                } else {
-                    "Off. Turn on in Settings to block Command Prompt and PowerShell popups."
-                };
-                d::note(ui, sub);
-            });
+            ui.label(
+                RichText::new("Command Prompt & PowerShell Blocker (RCE Guard)")
+                    .font(d::bold(13.5))
+                    .color(p.text),
+            );
+            if rce_on {
+                d::status_pill(ui, "Active", true);
+            } else if self.config.block_shells_in_games {
+                d::status_pill(ui, "Auto in Games", true);
+            }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if d::subtle_button(ui, "Settings").clicked() {
                     self.page = Page::Settings;
                 }
             });
         });
+        let sub = if self.config.block_shells {
+            "Blocking Command Prompt, PowerShell, and script popups everywhere."
+        } else if self.health.shell_block_active {
+            "Game detected: blocking Command Prompt, PowerShell, and scripts automatically."
+        } else if self.config.block_shells_in_games {
+            "Automatically turns on whenever a game is running to block remote commands."
+        } else {
+            "Off. Turn on in Settings to block Command Prompt and PowerShell popups."
+        };
+        d::note(ui, sub);
 
         ui.add_space(10.);
         ui.collapsing(
@@ -2411,24 +2407,16 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Block Command Prompt & PowerShell (RCE Guard)")
-                                    .font(d::bold(14.))
-                                    .color(p.text),
-                            );
-                            if self.config.block_shells {
-                                d::status_pill(ui, "On", true);
-                            } else if self.health.shell_block_active {
-                                d::status_pill(ui, "Active in Game", true);
-                            }
-                        });
-                        d::note(
-                            ui,
-                            "Blocks Command Prompt, PowerShell, stealth system tools, multi-step game chains, remote network or temp drops, silent startup implants, and hijack ports.",
-                        );
-                    });
+                    ui.label(
+                        RichText::new("Block Command Prompt & PowerShell (RCE Guard)")
+                            .font(d::bold(14.))
+                            .color(p.text),
+                    );
+                    if self.config.block_shells {
+                        d::status_pill(ui, "On", true);
+                    } else if self.health.shell_block_active {
+                        d::status_pill(ui, "Active in Game", true);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if d::segment(ui, "On", self.config.block_shells) {
                             self.config.block_shells = true;
@@ -2455,6 +2443,11 @@ impl App {
                         }
                     });
                 });
+                ui.add_space(4.);
+                d::note(
+                    ui,
+                    "Blocks Command Prompt, PowerShell, stealth system tools, multi-step game chains, remote network or temp drops, silent startup implants, and hijack ports.",
+                );
 
                 ui.add_space(10.);
                 d::hairline(ui, p);
@@ -2530,27 +2523,11 @@ impl App {
 
                 let auto_checks = self.config.downloads && self.config.usb_guard;
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Auto-check downloads & USB drives")
-                                .font(d::bold(13.5))
-                                .color(p.text),
-                        );
-                        let total_checked =
-                            self.health.downloads_checked + self.health.usb_checked;
-                        if total_checked > 0 {
-                            d::note(
-                                ui,
-                                format!(
-                                    "Checked {} download{} and {} USB drive{} silently.",
-                                    self.health.downloads_checked,
-                                    if self.health.downloads_checked == 1 { "" } else { "s" },
-                                    self.health.usb_checked,
-                                    if self.health.usb_checked == 1 { "" } else { "s" }
-                                ),
-                            );
-                        }
-                    });
+                    ui.label(
+                        RichText::new("Auto-check downloads & USB drives")
+                            .font(d::bold(13.5))
+                            .color(p.text),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if d::segment(ui, "On", auto_checks) {
                             self.config.downloads = true;
@@ -2565,6 +2542,19 @@ impl App {
                         }
                     });
                 });
+                let total_checked = self.health.downloads_checked + self.health.usb_checked;
+                if total_checked > 0 {
+                    d::note(
+                        ui,
+                        format!(
+                            "Checked {} download{} and {} USB drive{} silently.",
+                            self.health.downloads_checked,
+                            if self.health.downloads_checked == 1 { "" } else { "s" },
+                            self.health.usb_checked,
+                            if self.health.usb_checked == 1 { "" } else { "s" }
+                        ),
+                    );
+                }
 
                 ui.add_space(10.);
                 d::hairline(ui, p);
@@ -2825,17 +2815,11 @@ impl App {
                         ui.add_space(10.);
 
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Anti-Cheat-Safe Game Memory Lock")
-                                        .font(d::bold(13.))
-                                        .color(p.text),
-                                );
-                                d::note(
-                                    ui,
-                                    "Turns on Windows memory protections (DEP, ASLR, SEHOP) for your games.",
-                                );
-                            });
+                            ui.label(
+                                RichText::new("Anti-Cheat-Safe Game Memory Lock")
+                                    .font(d::bold(13.))
+                                    .color(p.text),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if self.job.is_none() {
                                     if d::ghost_button(ui, "Reset", false).clicked() {
@@ -2865,6 +2849,10 @@ impl App {
                                 }
                             });
                         });
+                        d::note(
+                            ui,
+                            "Turns on Windows memory protections (DEP, ASLR, SEHOP) for your games.",
+                        );
                     },
                 );
             });
