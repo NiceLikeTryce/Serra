@@ -135,6 +135,27 @@ const GAME_APPS: &[(&str, &str)] = &[
     ("iw4sp.exe", "Call of Duty"),
     ("iw4x.exe", "Call of Duty"),
     ("iw4x (mm).exe", "Call of Duty"),
+    ("iw5mp.exe", "Call of Duty"),
+    ("t6mp.exe", "Call of Duty"),
+    ("t6zm.exe", "Call of Duty"),
+    ("blackops3.exe", "Call of Duty"),
+    ("plutonium-bootstrapper-win32.exe", "Call of Duty"),
+    ("darksoulsremastered.exe", "Dark Souls"),
+    ("darksoulsii.exe", "Dark Souls II"),
+    ("darksoulsiii.exe", "Dark Souls III"),
+    ("gmod.exe", "Garry's Mod"),
+    ("left4dead2.exe", "Left 4 Dead 2"),
+    ("rustclient.exe", "Rust"),
+    ("fivem.exe", "FiveM"),
+    ("escapefromtarkov.exe", "Escape from Tarkov"),
+    ("robloxplayerbeta.exe", "Roblox"),
+    ("lethal company.exe", "Lethal Company"),
+    ("terraria.exe", "Terraria"),
+    ("dayz_x64.exe", "DayZ"),
+    ("helldivers2.exe", "Helldivers 2"),
+    ("palworld-win64-shipping.exe", "Palworld"),
+    ("bg3.exe", "Baldur's Gate 3"),
+    ("bg3_dx11.exe", "Baldur's Gate 3"),
     ("minecraft.windows.exe", "Minecraft"),
     ("javaw.exe", "Minecraft"),
 ];
@@ -471,6 +492,65 @@ fn save_and_alert(root: &Path, mut finding: Finding, pid: Option<u32>, counters:
     }
 }
 
+/// Walks up to 6 parent hops to detect indirect multi-hop RCE chains
+/// (e.g. `game.exe -> helper.exe -> payload.exe`), stopping at OS shell roots.
+fn find_protected_ancestor(
+    start_ppid: u32,
+    pid_names: &HashMap<u32, String>,
+    pid_parents: &HashMap<u32, u32>,
+    pid_game_dirs: &HashSet<u32>,
+    protected_apps: &[String],
+) -> Option<(String, bool)> {
+    const STOP_ROOTS: &[&str] = &[
+        "explorer.exe",
+        "services.exe",
+        "svchost.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "userinit.exe",
+        "steam.exe",
+        "serra.exe",
+    ];
+    let mut cur = start_ppid;
+    let mut visited = HashSet::new();
+    for _ in 0..6 {
+        if cur <= 4 || !visited.insert(cur) {
+            break;
+        }
+        let Some(name) = pid_names.get(&cur) else {
+            break;
+        };
+        let lower = name.to_ascii_lowercase();
+        if STOP_ROOTS.contains(&lower.as_str()) {
+            break;
+        }
+        let in_game_dir = pid_game_dirs.contains(&cur);
+        if in_game_dir
+            || protected_apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&lower))
+        {
+            return Some((name.clone(), in_game_dir));
+        }
+        cur = *pid_parents.get(&cur).unwrap_or(&0);
+    }
+    None
+}
+
+fn is_safe_temp_launcher(parent_name: &str) -> bool {
+    let lower = parent_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "explorer.exe"
+            | "msiexec.exe"
+            | "serra.exe"
+            | "steam.exe"
+            | "epicgameslauncher.exe"
+            | "battle.net.exe"
+            | "riotclientservices.exe"
+    ) || crate::exploit_guard::is_browser_app(&lower)
+}
+
 pub fn run(
     root: PathBuf,
     stop: Arc<AtomicBool>,
@@ -483,6 +563,7 @@ pub fn run(
         .into_iter()
         .map(|(pid, _, _)| pid)
         .collect();
+    let mut pid_game_dirs: HashSet<u32> = HashSet::new();
     let mut seen_startup = startup_entries();
     let mut clean_cache: HashMap<(PathBuf, u64, SystemTime), ()> = HashMap::new();
     let mut read_buf = vec![0u8; 128 * 1024];
@@ -526,17 +607,60 @@ pub fn run(
 
         // Fast snapshot: only PID, PPID, and exe name (no OpenProcess per process!)
         let entries = running_process_entries();
-        let pid_names: HashMap<u32, String> = entries
-            .iter()
-            .map(|(pid, _, name)| (*pid, name.clone()))
-            .collect();
+        let mut pid_names: HashMap<u32, String> = HashMap::with_capacity(entries.len());
+        let mut pid_parents: HashMap<u32, u32> = HashMap::with_capacity(entries.len());
+        for (pid, ppid, name) in &entries {
+            pid_names.insert(*pid, name.clone());
+            pid_parents.insert(*pid, *ppid);
+        }
         seen_pids.retain(|p| pid_names.contains_key(p));
+        pid_game_dirs.retain(|p| pid_names.contains_key(p));
+
+        // Only query full image path for brand-new PIDs (cuts OpenProcess calls by ~1000x!)
+        let new_procs: Vec<ProcInfo> = entries
+            .into_iter()
+            .filter(|(pid, _, _)| seen_pids.insert(*pid))
+            .map(|(pid, ppid, name)| {
+                // Anti-cheat safe: never open a handle to a protected game process.
+                let is_protected = cfg
+                    .exploit_guard_apps
+                    .iter()
+                    .any(|app| app.eq_ignore_ascii_case(&name));
+                let path = if is_protected {
+                    None
+                } else {
+                    process_image(pid)
+                };
+                if path
+                    .as_deref()
+                    .is_some_and(crate::exploit_guard::is_game_install_path)
+                {
+                    pid_game_dirs.insert(pid);
+                }
+                ProcInfo {
+                    pid,
+                    ppid,
+                    name,
+                    path,
+                }
+            })
+            .collect();
 
         let running_game = detect_game_only(
             &pid_names,
             &cfg.custom_game_mode_apps,
             &cfg.exploit_guard_apps,
         )
+        .or_else(|| {
+            pid_game_dirs.iter().next().and_then(|pid| {
+                pid_names.get(pid).map(|n| {
+                    n.strip_suffix(".exe")
+                        .or_else(|| n.strip_suffix(".EXE"))
+                        .unwrap_or(n)
+                        .to_owned()
+                })
+            })
+        })
         .or_else(|| is_d3d_fullscreen_game().then(|| "Fullscreen Game".to_owned()));
         let game_mode_app = running_game
             .clone()
@@ -557,30 +681,6 @@ pub fn run(
             .shell_block_active
             .store(shell_block_active, Ordering::Relaxed);
         tray::set_silent(in_game_mode || in_quiet_hours);
-
-        // Only query full image path for brand-new PIDs (cuts OpenProcess calls by ~1000x!)
-        let new_procs: Vec<ProcInfo> = entries
-            .into_iter()
-            .filter(|(pid, _, _)| seen_pids.insert(*pid))
-            .map(|(pid, ppid, name)| {
-                // Anti-cheat safe: never open a handle to a protected game process.
-                let is_protected = cfg
-                    .exploit_guard_apps
-                    .iter()
-                    .any(|app| app.eq_ignore_ascii_case(&name));
-                let path = if is_protected {
-                    None
-                } else {
-                    process_image(pid)
-                };
-                ProcInfo {
-                    pid,
-                    ppid,
-                    name,
-                    path,
-                }
-            })
-            .collect();
 
         // Credential & Info-Stealer Guard: immediately stop known password/browser-dumping tools
         if cfg.credential_guard {
@@ -625,13 +725,13 @@ pub fn run(
             }
         }
 
-        // Global Command Prompt & PowerShell RCE Blocker (active when switched On or automatically during any game)
+        // Multi-Layer RCE Guard (active when switched On or automatically during any game):
+        // 1) Command shells & stealth LOLBin executors (cmd, powershell, mshta, certutil, wmic...)
+        // 2) Remote UNC network share executions (\\attacker\share\payload.exe)
+        // 3) Unexpected Temp / Public / Recycle.Bin payload drops launched during gameplay
         let mut blocked_pids: HashSet<u32> = HashSet::new();
         if shell_block_active {
             for proc_info in &new_procs {
-                if !crate::exploit_guard::is_command_shell(&proc_info.name) {
-                    continue;
-                }
                 let parent_name = pid_names
                     .get(&proc_info.ppid)
                     .map(String::as_str)
@@ -640,19 +740,55 @@ pub fn run(
                 if parent_name.eq_ignore_ascii_case("serra.exe") {
                     continue;
                 }
+                let is_shell = crate::exploit_guard::is_command_shell(&proc_info.name);
+                let is_unc = proc_info
+                    .path
+                    .as_deref()
+                    .is_some_and(crate::exploit_guard::is_unc_network_path);
+                let is_game_temp_drop = running_game.is_some()
+                    && proc_info
+                        .path
+                        .as_deref()
+                        .is_some_and(crate::exploit_guard::is_high_risk_drop_path)
+                    && !is_safe_temp_launcher(parent_name)
+                    && !crate::exploit_guard::is_approved_game_helper(
+                        &proc_info.name,
+                        &cfg.exploit_guard_allowed_children,
+                    )
+                    && !proc_info
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| cfg.is_allowed(p));
+
+                if !is_shell && !is_unc && !is_game_temp_drop {
+                    continue;
+                }
+
                 let terminated = terminate_pid(proc_info.pid);
                 if terminated {
                     counters.blocked.fetch_add(1, Ordering::Relaxed);
                 }
                 blocked_pids.insert(proc_info.pid);
-                let reason = if let Some(game) = running_game.as_deref() {
+                let reason = if is_unc {
+                    format!(
+                        "Blocked remote network file launch {} (started by {}) to prevent SMB/network RCE.",
+                        proc_info.name, parent_name
+                    )
+                } else if is_game_temp_drop {
+                    format!(
+                        "Blocked temporary/public folder drop {} (started by {}) while playing {}.",
+                        proc_info.name,
+                        parent_name,
+                        running_game.as_deref().unwrap_or("a game")
+                    )
+                } else if let Some(game) = running_game.as_deref() {
                     format!(
                         "Blocked {} (started by {}) while playing {} to prevent remote command execution.",
                         proc_info.name, parent_name, game
                     )
                 } else {
                     format!(
-                        "Blocked {} (started by {}) while Command & PowerShell Blocker is turned on.",
+                        "Blocked {} (started by {}) while RCE Guard is turned on.",
                         proc_info.name, parent_name
                     )
                 };
@@ -698,21 +834,31 @@ pub fn run(
             }
         }
 
-        // Anti-cheat-safe Exploit Guard: stop protected games/apps from spawning shells or temp payloads
+        // Anti-cheat-safe Multi-Hop Exploit Guard: catches direct AND indirect chains
+        // (e.g. game -> helper -> LOLBin / temp drop / unapproved program) up to 6 parent hops.
         if cfg.exploit_guard {
             for proc_info in &new_procs {
                 if blocked_pids.contains(&proc_info.pid) {
                     continue;
                 }
-                if let Some(parent_name) = pid_names.get(&proc_info.ppid) {
-                    if let Some(verdict) = crate::exploit_guard::evaluate_spawn(
-                        parent_name,
-                        &proc_info.name,
-                        proc_info.path.as_deref(),
-                        &cfg.exploit_guard_apps,
-                        cfg.exploit_guard_strict_drop,
-                        cfg.exploit_guard_whitelist_mode,
-                        &cfg.exploit_guard_allowed_children,
+                if let Some((ancestor_name, ancestor_is_game_dir)) = find_protected_ancestor(
+                    proc_info.ppid,
+                    &pid_names,
+                    &pid_parents,
+                    &pid_game_dirs,
+                    &cfg.exploit_guard_apps,
+                ) {
+                    if let Some(verdict) = crate::exploit_guard::evaluate_spawn_with_ancestor(
+                        &crate::exploit_guard::SpawnCheck {
+                            ancestor_name: &ancestor_name,
+                            ancestor_is_game_dir,
+                            child_name: &proc_info.name,
+                            child_path: proc_info.path.as_deref(),
+                            protected_apps: &cfg.exploit_guard_apps,
+                            strict_drop: cfg.exploit_guard_strict_drop,
+                            whitelist_mode: cfg.exploit_guard_whitelist_mode,
+                            allowed_children: &cfg.exploit_guard_allowed_children,
+                        },
                     ) {
                         let terminated = terminate_pid(proc_info.pid);
                         if terminated {
@@ -754,12 +900,12 @@ pub fn run(
                                 .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
                             digest,
                             name: format!(
-                                "Exploit Guard blocked {} → {}",
+                                "RCE Guard blocked {} → {}",
                                 verdict.parent_name, proc_info.name
                             ),
                             confirmed: false,
                             at: store::now(),
-                            origin: "Exploit Guard".into(),
+                            origin: "RCE Guard".into(),
                             detail: verdict.reason,
                             vt: None,
                         };
@@ -770,14 +916,12 @@ pub fn run(
             }
         }
 
-        if !cfg.live_monitor || in_game_mode {
-            continue;
-        }
-
+        // Silent Startup Persistence Guard: runs EVEN WHILE GAMING so an exploit cannot
+        // quietly plant a program into Windows startup during a match.
         tick = tick.wrapping_add(1);
-        let check_startup = tick.is_multiple_of(5);
+        let check_startup = tick.is_multiple_of(8);
         let mut new_startups = Vec::new();
-        if check_startup {
+        if check_startup && (cfg.live_monitor || shell_block_active) {
             let now_startup = startup_entries();
             for (name, cmd) in now_startup {
                 if name.eq_ignore_ascii_case("SerraMonitor") {
@@ -791,29 +935,38 @@ pub fn run(
             }
         }
 
+        if !cfg.live_monitor || (in_game_mode && new_startups.is_empty()) {
+            continue;
+        }
+
         // Filter out already-known clean processes BEFORE touching the shared rule engine
         let mut to_scan_procs: Vec<(u32, PathBuf, (PathBuf, u64, SystemTime))> = Vec::new();
-        for proc_info in new_procs {
-            let Some(exe_path) = proc_info.path else {
-                continue;
-            };
-            if exe_path.starts_with(&root)
-                || self_exe.as_ref().is_some_and(|s| s == &exe_path)
-                || cfg.is_allowed(&exe_path)
-            {
-                continue;
+        if !in_game_mode {
+            for proc_info in new_procs {
+                if blocked_pids.contains(&proc_info.pid) {
+                    continue;
+                }
+                let Some(exe_path) = proc_info.path else {
+                    continue;
+                };
+                if exe_path.starts_with(&root)
+                    || self_exe.as_ref().is_some_and(|s| s == &exe_path)
+                    || cfg.is_allowed(&exe_path)
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&exe_path) else {
+                    continue;
+                };
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                let cache_key = (exe_path.clone(), meta.len(), mtime);
+                if clean_cache.contains_key(&cache_key) {
+                    continue;
+                }
+                to_scan_procs.push((proc_info.pid, exe_path, cache_key));
             }
-            let Ok(meta) = fs::metadata(&exe_path) else {
-                continue;
-            };
-            let Ok(mtime) = meta.modified() else {
-                continue;
-            };
-            let cache_key = (exe_path.clone(), meta.len(), mtime);
-            if clean_cache.contains_key(&cache_key) {
-                continue;
-            }
-            to_scan_procs.push((proc_info.pid, exe_path, cache_key));
         }
 
         if to_scan_procs.is_empty() && new_startups.is_empty() {
@@ -963,5 +1116,17 @@ mod tests {
             detect_game_only(&procs, &[], &[]).as_deref(),
             Some("World of Warcraft")
         );
+
+        // Multi-hop ancestor test: game -> helper -> payload
+        let mut pid_names = HashMap::new();
+        pid_names.insert(100, "explorer.exe".into());
+        pid_names.insert(200, "BlackOps3.exe".into());
+        pid_names.insert(300, "crash_helper.exe".into());
+        let mut pid_parents = HashMap::new();
+        pid_parents.insert(200, 100);
+        pid_parents.insert(300, 200);
+        let apps = crate::exploit_guard::default_protected_apps();
+        let found = find_protected_ancestor(300, &pid_names, &pid_parents, &HashSet::new(), &apps);
+        assert_eq!(found, Some(("BlackOps3.exe".into(), false)));
     }
 }

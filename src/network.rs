@@ -307,14 +307,36 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let suspicious = rules.iter().any(|r| r.matches(ip));
-            let reason = if suspicious {
+            let is_game_proc = path
+                .as_deref()
+                .is_some_and(crate::exploit_guard::is_game_install_path)
+                || (!crate::exploit_guard::is_browser_app(&app)
+                    && !app.eq_ignore_ascii_case("discord.exe")
+                    && cfg
+                        .exploit_guard_apps
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&app)));
+            let bad_ip_hit = rules.iter().any(|r| r.matches(ip));
+            let rce_port_reason = if is_game_proc && (cfg.block_shells || cfg.block_shells_in_games || cfg.exploit_guard) {
+                crate::exploit_guard::rce_risk_port_reason(port)
+            } else {
+                None
+            };
+            let suspicious = bad_ip_hit || rce_port_reason.is_some();
+            let reason = if let Some(port_why) = rce_port_reason {
+                port_why.into()
+            } else if bad_ip_hit {
                 "Known malicious server address".into()
             } else {
                 String::new()
             };
             if suspicious && alerted.insert((pid, ip_str.clone())) {
                 counters.flagged.fetch_add(1, Ordering::Relaxed);
+                let auto_blocked = if rce_port_reason.is_some() {
+                    block_ip(&ip_str).is_ok()
+                } else {
+                    false
+                };
                 let finding_path = path.unwrap_or_else(|| PathBuf::from(&app));
                 let digest = format!(
                     "{:x}",
@@ -323,15 +345,27 @@ pub fn run(root: PathBuf, stop: Arc<AtomicBool>, counters: Arc<NetCounters>) {
                 let finding = Finding {
                     path: finding_path,
                     digest,
-                    name: format!("Malicious network connection to {ip_str}:{port}"),
+                    name: if rce_port_reason.is_some() {
+                        format!("RCE Guard flagged {app} -> {ip_str}:{port}")
+                    } else {
+                        format!("Malicious network connection to {ip_str}:{port}")
+                    },
                     confirmed: false,
                     at: store::now(),
-                    origin: "Network monitor".into(),
-                    detail: format!("{app} connected to known malicious address {ip_str}:{port}."),
+                    origin: if rce_port_reason.is_some() {
+                        "RCE Guard".into()
+                    } else {
+                        "Network monitor".into()
+                    },
+                    detail: if auto_blocked {
+                        format!("{app} tried to connect to {ip_str}:{port} ({reason}). Serra blocked this address in Windows Firewall.")
+                    } else {
+                        format!("{app} connected to {ip_str}:{port} ({reason}).")
+                    },
                     vt: None,
                 };
                 let _ = finding.save(&root);
-                tray::alert(false);
+                tray::alert(auto_blocked);
             }
             list.push(NetConnection {
                 pid,

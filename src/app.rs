@@ -2426,7 +2426,7 @@ impl App {
                         });
                         d::note(
                             ui,
-                            "Stops Command Prompt, PowerShell, and hidden scripts from popping up or running remotely.",
+                            "Blocks Command Prompt, PowerShell, stealth system tools, multi-step game chains, remote network or temp drops, silent startup implants, and hijack ports.",
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -2815,6 +2815,52 @@ impl App {
                                             false,
                                         ),
                                         Err(e) => self.set_notice(e.to_string(), true),
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.);
+                        d::hairline(ui, p);
+                        ui.add_space(10.);
+
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Anti-Cheat-Safe Game Memory Lock")
+                                        .font(d::bold(13.))
+                                        .color(p.text),
+                                );
+                                d::note(
+                                    ui,
+                                    "Turns on Windows memory protections (DEP, ASLR, SEHOP) for your games.",
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if self.job.is_none() {
+                                    if d::ghost_button(ui, "Reset", false).clicked() {
+                                        let mut apps = self.config.exploit_guard_apps.clone();
+                                        apps.extend(self.config.custom_game_mode_apps.clone());
+                                        self.run_background_task(
+                                            "Resetting game memory locks...",
+                                            move || {
+                                                let n = exploit_guard::reset_windows_hardening(&apps)?;
+                                                Ok(format!("Reset Windows memory locks for {n} apps."))
+                                            },
+                                        );
+                                    }
+                                    if d::subtle_button(ui, "Harden Games").clicked() {
+                                        let mut apps = self.config.exploit_guard_apps.clone();
+                                        apps.extend(self.config.custom_game_mode_apps.clone());
+                                        self.run_background_task(
+                                            "Applying anti-cheat-safe memory locks...",
+                                            move || {
+                                                let n = exploit_guard::apply_windows_hardening(&apps)?;
+                                                Ok(format!(
+                                                    "Applied anti-cheat-safe memory protection to {n} games & apps."
+                                                ))
+                                            },
+                                        );
                                     }
                                 }
                             });
