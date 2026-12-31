@@ -175,6 +175,14 @@ impl Engine {
         })
     }
     pub fn is_allowed(&self, path: &Path) -> bool {
+        if let Ok(self_exe) = std::env::current_exe() {
+            if path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&self_exe.to_string_lossy())
+            {
+                return true;
+            }
+        }
         store::path_allowed(&self.allowlist, path)
     }
     pub fn clone_scanner(&self) -> boreal::Scanner {

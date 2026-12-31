@@ -206,8 +206,8 @@ pub(crate) fn detect_game_only(
     for name in procs.values() {
         let lower = name.to_ascii_lowercase();
         if crate::exploit_guard::is_browser_app(&lower)
+            || crate::exploit_guard::is_launcher_or_service(&lower)
             || lower == "discord.exe"
-            || lower == "leagueclient.exe"
         {
             continue;
         }
@@ -521,7 +521,9 @@ fn find_protected_ancestor(
             break;
         };
         let lower = name.to_ascii_lowercase();
-        if STOP_ROOTS.contains(&lower.as_str()) {
+        if STOP_ROOTS.contains(&lower.as_str())
+            || crate::exploit_guard::is_launcher_or_service(&lower)
+        {
             break;
         }
         let in_game_dir = pid_game_dirs.contains(&cur);
@@ -828,6 +830,7 @@ pub fn run(
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| proc_info.name.clone());
+                // Log RCE Guard blocks in exploit_events.json (NOT in Scan -> Alerts malware findings)
                 crate::exploit_guard::record_event(
                     &root,
                     crate::exploit_guard::ExploitEvent {
@@ -836,31 +839,10 @@ pub fn run(
                         parent_pid: proc_info.ppid,
                         child_name: proc_info.name.clone(),
                         child_path: child_path_str,
-                        reason: reason.clone(),
+                        reason,
                         terminated,
                     },
                 );
-                let digest = format!(
-                    "{:x}",
-                    Sha256::digest(
-                        format!("rce:{}:{}:{}", parent_name, proc_info.name, store::now())
-                            .as_bytes()
-                    )
-                );
-                let finding = Finding {
-                    path: proc_info
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
-                    digest,
-                    name: format!("RCE Guard blocked {}", proc_info.name),
-                    confirmed: false,
-                    at: store::now(),
-                    origin: "RCE Guard".into(),
-                    detail: reason,
-                    vt: None,
-                };
-                let _ = finding.save(&root);
                 tray::alert(terminated);
             }
         }
@@ -904,43 +886,14 @@ pub fn run(
                             &root,
                             crate::exploit_guard::ExploitEvent {
                                 at: store::now(),
-                                parent_name: verdict.parent_name.clone(),
+                                parent_name: verdict.parent_name,
                                 parent_pid: proc_info.ppid,
                                 child_name: proc_info.name.clone(),
-                                child_path: child_path_str.clone(),
-                                reason: verdict.reason.clone(),
+                                child_path: child_path_str,
+                                reason: verdict.reason,
                                 terminated,
                             },
                         );
-                        let digest = format!(
-                            "{:x}",
-                            Sha256::digest(
-                                format!(
-                                    "exploit:{}:{}:{}",
-                                    verdict.parent_name,
-                                    proc_info.name,
-                                    store::now()
-                                )
-                                .as_bytes()
-                            )
-                        );
-                        let finding = Finding {
-                            path: proc_info
-                                .path
-                                .clone()
-                                .unwrap_or_else(|| PathBuf::from(&proc_info.name)),
-                            digest,
-                            name: format!(
-                                "RCE Guard blocked {} → {}",
-                                verdict.parent_name, proc_info.name
-                            ),
-                            confirmed: false,
-                            at: store::now(),
-                            origin: "RCE Guard".into(),
-                            detail: verdict.reason,
-                            vt: None,
-                        };
-                        let _ = finding.save(&root);
                         tray::alert(terminated);
                     }
                 }
