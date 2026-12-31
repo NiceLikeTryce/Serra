@@ -537,6 +537,33 @@ fn find_protected_ancestor(
     None
 }
 
+fn is_game_launcher(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "riot client.exe"
+            | "riotclientservices.exe"
+            | "riotclientux.exe"
+            | "riotclientuxrender.exe"
+            | "riotclientcrashhandler.exe"
+            | "leagueclient.exe"
+            | "leagueclientux.exe"
+            | "leagueclientuxrender.exe"
+            | "leaguecrashhandler.exe"
+            | "leaguecrashhandler64.exe"
+            | "vgc.exe"
+            | "vgtray.exe"
+            | "battle.net.exe"
+            | "agent.exe"
+            | "epicgameslauncher.exe"
+            | "epicwebhelper.exe"
+            | "steam.exe"
+            | "steamwebhelper.exe"
+            | "rockstar-games-launcher.exe"
+            | "socialclubhelper.exe"
+            | "launcherpatcher.exe"
+    )
+}
+
 fn is_safe_temp_launcher(parent_name: &str) -> bool {
     let lower = parent_name.to_ascii_lowercase();
     matches!(
@@ -652,13 +679,17 @@ pub fn run(
             &cfg.exploit_guard_apps,
         )
         .or_else(|| {
-            pid_game_dirs.iter().next().and_then(|pid| {
-                pid_names.get(pid).map(|n| {
+            pid_game_dirs.iter().find_map(|pid| {
+                let n = pid_names.get(pid)?;
+                if is_game_launcher(n) {
+                    return None;
+                }
+                Some(
                     n.strip_suffix(".exe")
                         .or_else(|| n.strip_suffix(".EXE"))
                         .unwrap_or(n)
-                        .to_owned()
-                })
+                        .to_owned(),
+                )
             })
         })
         .or_else(|| is_d3d_fullscreen_game().then(|| "Fullscreen Game".to_owned()));
