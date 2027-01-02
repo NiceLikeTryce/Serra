@@ -92,6 +92,7 @@ pub struct App {
     startup_loaded: bool,
 
     notice: String,
+    notice_at: Option<Instant>,
     failed: bool,
     vt_key_draft: String,
     poll: Instant,
@@ -113,6 +114,11 @@ impl App {
     pub fn new(root: PathBuf, config: Config, notice: String, minimized: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let vt_key_draft = config.virustotal_key.clone();
+        let notice_at = if notice.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
         let mut app = Self {
             minimize_once: minimized,
             corners: platform::WindowCorners::default(),
@@ -148,6 +154,7 @@ impl App {
             game_mode_input: String::new(),
             startup_loaded: false,
             notice,
+            notice_at,
             failed: false,
             vt_key_draft,
             poll: Instant::now() - Duration::from_secs(10),
@@ -171,6 +178,11 @@ impl App {
 
     fn set_notice(&mut self, msg: impl Into<String>, failed: bool) {
         self.notice = msg.into();
+        self.notice_at = if self.notice.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
         self.failed = failed;
     }
 
@@ -711,31 +723,59 @@ impl App {
         });
     }
 
-    fn render_notice_bar(&mut self, ui: &mut egui::Ui, p: d::Palette) {
+    fn render_notice_toast(&mut self, ctx: &egui::Context, p: d::Palette) {
         if self.notice.is_empty() {
             return;
+        }
+        // Auto-dismiss green confirmation notices after 5 seconds so they never linger
+        if !self.failed {
+            if let Some(at) = self.notice_at {
+                let elapsed = at.elapsed();
+                if elapsed >= Duration::from_secs(5) {
+                    self.notice.clear();
+                    self.notice_at = None;
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_secs(5) - elapsed);
+            }
         }
         let (bg, fg) = if self.failed {
             (p.warning_bg, p.warning)
         } else {
             (p.safe_bg, p.safe)
         };
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(10)
-            .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
-            .inner_margin(egui::Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.notice).size(12.5).color(fg));
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if d::ghost_button(ui, "Dismiss", false).clicked() {
-                            self.notice.clear();
-                        }
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("serra_notice_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -46.))
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg)
+                    .corner_radius(12)
+                    .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(110),
+                    })
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(680.);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.;
+                            ui.label(RichText::new(&self.notice).size(12.5).color(fg));
+                            if d::ghost_button(ui, "Dismiss", false).clicked() {
+                                dismiss = true;
+                            }
+                        });
                     });
-                });
             });
-        ui.add_space(16.);
+        if dismiss {
+            self.notice.clear();
+            self.notice_at = None;
+        }
     }
 
     fn render_home(&mut self, ui: &mut egui::Ui, p: d::Palette) {
@@ -2443,7 +2483,6 @@ impl eframe::App for App {
                             }
                             ui.vertical(|ui| {
                                 ui.set_width(col_w);
-                                self.render_notice_bar(ui, p);
                                 match self.page {
                                     Page::Home => self.render_home(ui, p),
                                     Page::Settings => self.render_settings(ctx, ui, p),
@@ -2453,6 +2492,7 @@ impl eframe::App for App {
                     });
             });
 
+        self.render_notice_toast(ctx, p);
         self.render_popups(ctx, p);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.screen_rect();
