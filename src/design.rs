@@ -174,14 +174,14 @@ pub fn unified_header(
                 palette.text,
             );
 
-            // Center: Floating rounded-full pill navigation bar (fixed widths + locked text positions)
-            let tabs = ["Home", "Shield", "Scan", "Settings"];
-            let mut item_widths = [0.0_f32; 4];
+            // Center: Floating rounded-full pill navigation bar (2 clean tabs, pixel-locked)
+            let tabs = ["Home", "Settings"];
+            let mut item_widths = [0.0_f32; 2];
             let mut total_w = 8.0_f32; // outer left + right 4px pad
             for (idx, label) in tabs.iter().enumerate() {
                 let g = painter.layout_no_wrap((*label).to_owned(), bold(13.), palette.text);
-                let badge_space = if idx == 2 && alerts > 0 { 22. } else { 0. };
-                let w = (g.size().x + 42. + badge_space).max(84.).round();
+                let badge_space = if idx == 0 && alerts > 0 { 22. } else { 0. };
+                let w = (g.size().x + 48. + badge_space).max(96.).round();
                 item_widths[idx] = w;
                 total_w += w;
                 if idx + 1 < tabs.len() {
@@ -228,7 +228,7 @@ pub fn unified_header(
                     palette.secondary_text
                 };
                 let galley = painter.layout_no_wrap((*label).to_owned(), bold(13.), text_color);
-                let badge_space = if idx == 2 && alerts > 0 { 22. } else { 0. };
+                let badge_space = if idx == 0 && alerts > 0 { 22. } else { 0. };
                 let text_x = (item_rect.center().x - galley.size().x * 0.5 - badge_space * 0.5
                     + 3.0)
                     .round();
@@ -242,7 +242,7 @@ pub fn unified_header(
                 }
                 painter.galley(pos2(text_x, text_y), galley, text_color);
 
-                if idx == 2 && alerts > 0 {
+                if idx == 0 && alerts > 0 {
                     let btxt = if alerts > 99 {
                         "99+".to_owned()
                     } else {
