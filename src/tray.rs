@@ -23,7 +23,9 @@ const ALERT: u32 = WM_APP + 2;
 const SCAN_DONE: u32 = WM_APP + 3;
 const MENU_OPEN: usize = 1001;
 const MENU_QUICK_SCAN: usize = 1002;
-const MENU_QUIT: usize = 1003;
+const MENU_TOGGLE_RCE: usize = 1003;
+const MENU_TOGGLE_PAUSE: usize = 1004;
+const MENU_QUIT: usize = 1005;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -69,8 +71,26 @@ unsafe fn show_menu(h: HWND) {
     if menu.is_null() {
         return;
     }
-    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open").as_ptr());
+    let cfg = crate::platform::data()
+        .ok()
+        .and_then(|r| crate::store::Config::load(&r).ok())
+        .unwrap_or_else(crate::store::Config::initial);
+    let rce_flags = MF_STRING | if cfg.block_shells { MF_CHECKED } else { 0 };
+    let pause_label = if cfg.is_paused() {
+        "Resume Guard"
+    } else {
+        "Pause Guard (1 Hour)"
+    };
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Serra").as_ptr());
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUICK_SCAN, wide("Quick Scan").as_ptr());
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    let _ = AppendMenuW(
+        menu,
+        rce_flags,
+        MENU_TOGGLE_RCE,
+        wide("Block Command Prompt & PowerShell (RCE Guard)").as_ptr(),
+    );
+    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE, wide(pause_label).as_ptr());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, wide("Quit").as_ptr());
     let mut pt: POINT = mem::zeroed();
@@ -95,6 +115,29 @@ unsafe fn show_menu(h: HWND) {
         MENU_QUICK_SCAN => {
             if let Ok(root) = crate::platform::data() {
                 let _ = crate::context::send_ui_request(&root, "quick", Vec::new());
+            }
+        }
+        MENU_TOGGLE_RCE => {
+            if let Ok(root) = crate::platform::data() {
+                if let Ok(mut c) = crate::store::Config::load(&root) {
+                    c.block_shells = !c.block_shells;
+                    if c.block_shells {
+                        c.exploit_guard = true;
+                    }
+                    let _ = c.save(&root);
+                }
+            }
+        }
+        MENU_TOGGLE_PAUSE => {
+            if let Ok(root) = crate::platform::data() {
+                if let Ok(mut c) = crate::store::Config::load(&root) {
+                    if c.is_paused() {
+                        c.paused_until = 0;
+                    } else {
+                        c.paused_until = crate::store::now() + 3600;
+                    }
+                    let _ = c.save(&root);
+                }
             }
         }
         MENU_QUIT => {

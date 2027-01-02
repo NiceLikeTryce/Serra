@@ -634,6 +634,12 @@ pub fn draw_chevron_right(painter: &egui::Painter, c: Pos2, color: C) {
     painter.line_segment([c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.2, 4.0)], stroke);
 }
 
+pub fn draw_chevron_down(painter: &egui::Painter, c: Pos2, color: C) {
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment([c + Vec2::new(-4.2, -2.0), c + Vec2::new(0.0, 2.2)], stroke);
+    painter.line_segment([c + Vec2::new(0.0, 2.2), c + Vec2::new(4.2, -2.0)], stroke);
+}
+
 pub fn primary(ui: &mut egui::Ui, s: &str) -> egui::Response {
     let p = Palette::from_visuals(ui.visuals());
     paint_centered_button(
@@ -752,4 +758,50 @@ pub fn status_dot(ui: &mut egui::Ui, ok: bool) {
     let color = if ok { p.safe } else { p.warning };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+/// Smooth sliding pill toggle switch (emerald green when on, muted gray when off).
+pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let p = Palette::from_visuals(ui.visuals());
+    let desired = egui::vec2(42., 24.);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut changed = false;
+    if resp.clicked() {
+        *on = !*on;
+        changed = true;
+        resp.mark_changed();
+    }
+    let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let track_bg = if *on {
+        if resp.hovered() {
+            p.safe.gamma_multiply(0.9)
+        } else {
+            p.safe
+        }
+    } else if resp.hovered() {
+        p.pressed
+    } else {
+        p.hover
+    };
+    let radius = rect.height() * 0.5;
+    ui.painter().rect_filled(rect, radius, track_bg);
+    if !*on {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, p.hairline),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let thumb_r = radius - 3.0;
+    let thumb_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+    let thumb_color = if *on {
+        C::WHITE
+    } else {
+        p.secondary_text
+    };
+    ui.painter()
+        .circle_filled(egui::pos2(thumb_x, rect.center().y), thumb_r, thumb_color);
+    changed
 }
